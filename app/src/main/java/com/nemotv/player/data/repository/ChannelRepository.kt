@@ -1,24 +1,31 @@
 package com.nemotv.player.data.repository
 
 import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.model.EpgProgram
+import com.nemotv.player.data.model.StreamSource
+import com.nemotv.player.data.model.DrmConfig
+import com.nemotv.player.data.model.PlaylistEntry
+import com.nemotv.player.data.model.MasterConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
-
-import java.io.File
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
 
 class ChannelRepository(private val context: Context) {
 
@@ -29,47 +36,60 @@ class ChannelRepository(private val context: Context) {
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     companion object {
         const val MASTER_CONFIG_URL = "https://nemotv-config.mymovies4ever.workers.dev/"
         const val LIVE_PLAYLIST_URL = "https://m3u8playlistterminal-jiotv.lovable.app/api/playlist"
-        private const val CACHE_FILE_NAME = "channels_cache.json"
+        private const val CACHE_FILE_NAME = "channels_cache_v5.json"
     }
 
-    var allChannels: List<Channel> = emptyList()
+    var allChannels by mutableStateOf<List<Channel>>(emptyList())
         private set
 
-    val categories: MutableList<String> = mutableListOf("All Channels")
-    val languages: MutableList<String> = mutableListOf("All Languages")
+    val categories: MutableList<String> = mutableStateListOf("All Channels")
+    val languages: MutableList<String> = mutableStateListOf("All Languages")
 
     var onChannelsUpdated: (() -> Unit)? = null
 
     suspend fun initialize(): List<Channel> = withContext(Dispatchers.IO) {
         if (allChannels.isNotEmpty()) return@withContext allChannels
 
-        // 1. Try loading cached channels if present
+        // 1. Wipe legacy caches from older builds
+        try {
+            File(context.filesDir, "channels_cache.json").delete()
+            File(context.filesDir, "channels_cache_v2.json").delete()
+            File(context.filesDir, "channels_cache_v3.json").delete()
+            File(context.filesDir, "channels_cache_v4.json").delete()
+        } catch (_: Exception) {}
+
+        // 2. Try loading cached channels if present
         val cached = loadFromDiskCache()
         if (cached != null && cached.isNotEmpty()) {
-            allChannels = cached
-            extractFilters()
+            withContext(Dispatchers.Main) {
+                allChannels = cached
+                extractFilters()
+            }
         } else {
-            // 2. Fall back to bundled assets
+            // 3. Fall back to bundled assets
             try {
                 val assetStream = context.assets.open("channels.json")
                 val content = assetStream.bufferedReader().use { it.readText() }
                 val list = json.decodeFromString<List<Channel>>(content)
-                allChannels = list.mapIndexed { idx, ch ->
+                val numbered = list.mapIndexed { idx, ch ->
                     ch.copy(channelNumber = idx + 1)
                 }
-                extractFilters()
+                withContext(Dispatchers.Main) {
+                    allChannels = numbered
+                    extractFilters()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
 
-        // 3. Asynchronously trigger fresh live token fetch
+        // 4. Asynchronously trigger fresh live token & playlist fetch
         refreshLiveTokensAsync()
 
         allChannels
@@ -81,10 +101,15 @@ class ChannelRepository(private val context: Context) {
         }
     }
 
+    data class ParsedM3u(
+        val channels: List<Channel>,
+        val sources: Map<String, StreamSource>
+    )
+
     suspend fun refreshLiveTokens(): Boolean = withContext(Dispatchers.IO) {
         try {
             // 1. Fetch master config from Cloudflare Worker
-            val playlistsToFetch = mutableListOf<com.nemotv.player.data.model.PlaylistEntry>()
+            val playlistsToFetch = mutableListOf<PlaylistEntry>()
             try {
                 val configReq = Request.Builder()
                     .url("$MASTER_CONFIG_URL?t=${System.currentTimeMillis()}")
@@ -94,7 +119,7 @@ class ChannelRepository(private val context: Context) {
                 if (configResp.isSuccessful) {
                     val configText = configResp.body?.string()
                     if (!configText.isNullOrBlank()) {
-                        val parsed = json.decodeFromString<com.nemotv.player.data.model.MasterConfig>(configText)
+                        val parsed = json.decodeFromString<MasterConfig>(configText)
                         playlistsToFetch.addAll(parsed.playlists.filter { it.enabled })
                     }
                 }
@@ -104,11 +129,12 @@ class ChannelRepository(private val context: Context) {
 
             // Fallback defaults if worker unreachable
             if (playlistsToFetch.isEmpty()) {
-                playlistsToFetch.add(com.nemotv.player.data.model.PlaylistEntry("AllInOne Reborn Live", "https://allinonereborn2.online/jiotv-m3u/jtv39.m3u8"))
-                playlistsToFetch.add(com.nemotv.player.data.model.PlaylistEntry("Terminal JioTV Live", LIVE_PLAYLIST_URL))
+                playlistsToFetch.add(PlaylistEntry("AllInOne Reborn Live", "https://allinonereborn2.online/jiotv-m3u/jtv39.m3u8"))
+                playlistsToFetch.add(PlaylistEntry("Terminal JioTV Live", LIVE_PLAYLIST_URL))
             }
 
-            val allLiveSources = mutableMapOf<String, com.nemotv.player.data.model.StreamSource>()
+            val allLiveSources = mutableMapOf<String, StreamSource>()
+            val allParsedChannels = mutableListOf<Channel>()
 
             for (pl in playlistsToFetch) {
                 try {
@@ -120,8 +146,9 @@ class ChannelRepository(private val context: Context) {
                     if (resp.isSuccessful) {
                         val body = resp.body?.string()
                         if (!body.isNullOrBlank() && (body.contains("#EXTM3U") || body.contains("#EXTINF"))) {
-                            val sources = parseM3uLiveSources(body, pl.name)
-                            allLiveSources.putAll(sources)
+                            val parsed = parseM3u(body, pl.name)
+                            allLiveSources.putAll(parsed.sources)
+                            allParsedChannels.addAll(parsed.channels)
                         }
                     }
                 } catch (pe: Exception) {
@@ -129,31 +156,57 @@ class ChannelRepository(private val context: Context) {
                 }
             }
 
-            if (allLiveSources.isEmpty()) return@withContext false
+            if (allLiveSources.isEmpty() && allParsedChannels.isEmpty()) return@withContext false
 
-            val updated = allChannels.map { ch ->
+            val currentFleet = allChannels.toList()
+            val existingIds = currentFleet.map { it.id }.toMutableSet()
+            val existingTvgs = currentFleet.mapNotNull { it.tvgId }.filter { it.isNotBlank() }.toMutableSet()
+            val existingNames = currentFleet.map { it.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "") }.toMutableSet()
+
+            val merged = mutableListOf<Channel>()
+
+            // 1. Update existing channels with fresh sources & purge dead endpoints
+            for (ch in currentFleet) {
                 val normName = ch.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
                 val freshSource = allLiveSources[ch.tvgId] ?: allLiveSources[normName]
 
-                // Filter out dead 404 endpoints (jtv.mpd, jtv1.mpd)
                 val cleanSources = ch.sources.filter { s ->
                     !s.url.contains("jtv.mpd") && !s.url.contains("jtv1.mpd")
                 }
 
                 if (freshSource != null) {
                     val remaining = cleanSources.filter { it.url != freshSource.url }
-                    ch.copy(sources = listOf(freshSource) + remaining)
+                    merged.add(ch.copy(sources = listOf(freshSource) + remaining))
                 } else {
-                    ch.copy(sources = cleanSources)
+                    merged.add(ch.copy(sources = cleanSources))
                 }
             }
 
-            allChannels = updated
-            saveToDiskCache(updated)
-            extractFilters()
+            // 2. Add brand new channels from playlist that were not in bundled fleet
+            for (newCh in allParsedChannels) {
+                val norm = newCh.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+                val hasTvg = !newCh.tvgId.isNullOrBlank() && existingTvgs.contains(newCh.tvgId)
+                val hasName = norm.isNotBlank() && existingNames.contains(norm)
+                val hasId = existingIds.contains(newCh.id)
+
+                if (!hasTvg && !hasName && !hasId) {
+                    merged.add(newCh)
+                    existingIds.add(newCh.id)
+                    if (!newCh.tvgId.isNullOrBlank()) existingTvgs.add(newCh.tvgId)
+                    if (norm.isNotBlank()) existingNames.add(norm)
+                }
+            }
+
+            val numbered = merged.mapIndexed { idx, ch ->
+                ch.copy(channelNumber = idx + 1)
+            }
+
             withContext(Dispatchers.Main) {
+                allChannels = numbered
+                extractFilters()
                 onChannelsUpdated?.invoke()
             }
+            saveToDiskCache(numbered)
             true
         } catch (e: Exception) {
             e.printStackTrace()
@@ -161,18 +214,24 @@ class ChannelRepository(private val context: Context) {
         }
     }
 
-    private fun parseM3uLiveSources(content: String, playlistName: String = "Live Playlist"): Map<String, com.nemotv.player.data.model.StreamSource> {
-        val map = mutableMapOf<String, com.nemotv.player.data.model.StreamSource>()
+    private fun parseM3u(content: String, playlistName: String = "Live Playlist"): ParsedM3u {
+        val sourcesMap = mutableMapOf<String, StreamSource>()
+        val channelsList = mutableListOf<Channel>()
         val lines = content.split('\n')
 
         var curTvgId: String? = null
         var curName: String? = null
+        var curTitle: String = ""
+        var curLogo: String? = null
+        var curGroup: String? = null
         var curLicenseKey: String? = null
         var curCookie: String? = null
         var curUa: String = if (playlistName.contains("AllInOne")) "@allinone_reborn" else "Premium Plugx"
 
         val tvgIdRegex = Regex("""tvg-id="([^"]+)"""")
         val tvgNameRegex = Regex("""tvg-name="([^"]+)"""")
+        val tvgLogoRegex = Regex("""tvg-logo="([^"]+)"""")
+        val groupTitleRegex = Regex("""group-title="([^"]+)"""")
 
         for (rawLine in lines) {
             val line = rawLine.trim()
@@ -185,11 +244,16 @@ class ChannelRepository(private val context: Context) {
 
                 val idMatch = tvgIdRegex.find(line)
                 val nameMatch = tvgNameRegex.find(line)
+                val logoMatch = tvgLogoRegex.find(line)
+                val groupMatch = groupTitleRegex.find(line)
                 val commaIdx = line.lastIndexOf(',')
                 val title = if (commaIdx != -1) line.substring(commaIdx + 1).trim() else ""
 
                 curTvgId = idMatch?.groupValues?.get(1)?.trim()
                 curName = (nameMatch?.groupValues?.get(1)?.trim() ?: title).lowercase(Locale.ROOT)
+                curTitle = if (title.isNotBlank()) title else (nameMatch?.groupValues?.get(1)?.trim() ?: "Live Channel")
+                curLogo = logoMatch?.groupValues?.get(1)?.trim()
+                curGroup = groupMatch?.groupValues?.get(1)?.trim()
             } else if (line.startsWith("#KODIPROP:inputstream.adaptive.license_key=")) {
                 curLicenseKey = line.substringAfter('=').trim()
             } else if (line.startsWith("#EXTVLCOPT:http-user-agent=")) {
@@ -210,12 +274,12 @@ class ChannelRepository(private val context: Context) {
                 }
 
                 val drmConfig = if (!curLicenseKey.isNullOrBlank()) {
-                    com.nemotv.player.data.model.DrmConfig(type = "clearkey", key = curLicenseKey)
+                    DrmConfig(type = "clearkey", key = curLicenseKey)
                 } else null
 
                 val manifestType = if (line.contains(".mpd", ignoreCase = true)) "mpd" else "hls"
 
-                val source = com.nemotv.player.data.model.StreamSource(
+                val source = StreamSource(
                     url = line,
                     manifestType = manifestType,
                     drm = drmConfig,
@@ -224,15 +288,59 @@ class ChannelRepository(private val context: Context) {
                 )
 
                 if (!curTvgId.isNullOrBlank()) {
-                    map[curTvgId] = source
+                    sourcesMap[curTvgId] = source
                 }
                 if (!curName.isNullOrBlank()) {
                     val norm = curName.replace(Regex("[^a-z0-9]"), "")
-                    map[norm] = source
+                    sourcesMap[norm] = source
                 }
+
+                val chId = if (!curTvgId.isNullOrBlank()) "tvg_$curTvgId" else "ch_${curName?.replace(Regex("[^a-z0-9]"), "")}"
+                val ch = Channel(
+                    id = chId,
+                    name = curTitle,
+                    title = curTitle,
+                    tvgId = curTvgId,
+                    logo = curLogo,
+                    group = curGroup,
+                    category = detectCategory(curGroup, curTitle),
+                    language = detectLanguage(curGroup, curTitle),
+                    sources = listOf(source)
+                )
+                channelsList.add(ch)
             }
         }
-        return map
+        return ParsedM3u(channelsList, sourcesMap)
+    }
+
+    private fun detectCategory(group: String?, name: String): String {
+        val s = "${group ?: ""} $name".lowercase(Locale.ROOT)
+        return when {
+            s.contains("sport") || s.contains("cricket") || s.contains("football") -> "Sports"
+            s.contains("news") || s.contains("samachar") -> "News"
+            s.contains("kid") || s.contains("cartoon") || s.contains("pogo") || s.contains("nick") -> "Kids"
+            s.contains("music") || s.contains("song") || s.contains("mtv") || s.contains("9x") -> "Music"
+            s.contains("infotain") || s.contains("discovery") || s.contains("nat geo") || s.contains("history") -> "Infotainment"
+            s.contains("devotion") || s.contains("bhakti") || s.contains("spiritual") || s.contains("prarthana") -> "Devotional"
+            s.contains("movie") || s.contains("cinema") -> "Movies"
+            else -> "Entertainment"
+        }
+    }
+
+    private fun detectLanguage(group: String?, name: String): String {
+        val s = "${group ?: ""} $name".lowercase(Locale.ROOT)
+        return when {
+            s.contains("malayalam") || s.contains("asianet") || s.contains("surya") || s.contains("mazhavil") || s.contains("kairali") -> "Malayalam"
+            s.contains("tamil") || s.contains("sun tv") || s.contains("vijay") || s.contains("kalaignar") -> "Tamil"
+            s.contains("telugu") || s.contains("etv") || s.contains("gemini") || s.contains("maa tv") -> "Telugu"
+            s.contains("kannada") || s.contains("udaya") -> "Kannada"
+            s.contains("bengali") || s.contains("bangla") -> "Bengali"
+            s.contains("marathi") -> "Marathi"
+            s.contains("punjabi") -> "Punjabi"
+            s.contains("hindi") -> "Hindi"
+            s.contains("english") -> "English"
+            else -> "General"
+        }
     }
 
     private fun loadFromDiskCache(): List<Channel>? {
