@@ -33,6 +33,7 @@ class ChannelRepository(private val context: Context) {
         .build()
 
     companion object {
+        const val MASTER_CONFIG_URL = "https://nemotv-config.mymovies4ever.workers.dev/"
         const val LIVE_PLAYLIST_URL = "https://m3u8playlistterminal-jiotv.lovable.app/api/playlist"
         private const val CACHE_FILE_NAME = "channels_cache.json"
     }
@@ -82,27 +83,68 @@ class ChannelRepository(private val context: Context) {
 
     suspend fun refreshLiveTokens(): Boolean = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder()
-                .url("$LIVE_PLAYLIST_URL?t=${System.currentTimeMillis()}")
-                .header("User-Agent", "NemoTV/2.0 (Android)")
-                .build()
+            // 1. Fetch master config from Cloudflare Worker
+            val playlistsToFetch = mutableListOf<com.nemotv.player.data.model.PlaylistEntry>()
+            try {
+                val configReq = Request.Builder()
+                    .url("$MASTER_CONFIG_URL?t=${System.currentTimeMillis()}")
+                    .header("User-Agent", "NemoTV/2.0 (Android)")
+                    .build()
+                val configResp = httpClient.newCall(configReq).execute()
+                if (configResp.isSuccessful) {
+                    val configText = configResp.body?.string()
+                    if (!configText.isNullOrBlank()) {
+                        val parsed = json.decodeFromString<com.nemotv.player.data.model.MasterConfig>(configText)
+                        playlistsToFetch.addAll(parsed.playlists.filter { it.enabled })
+                    }
+                }
+            } catch (ce: Exception) {
+                ce.printStackTrace()
+            }
 
-            val response = httpClient.newCall(req).execute()
-            if (!response.isSuccessful) return@withContext false
+            // Fallback defaults if worker unreachable
+            if (playlistsToFetch.isEmpty()) {
+                playlistsToFetch.add(com.nemotv.player.data.model.PlaylistEntry("AllInOne Reborn Live", "https://allinonereborn2.online/jiotv-m3u/jtv39.m3u8"))
+                playlistsToFetch.add(com.nemotv.player.data.model.PlaylistEntry("Terminal JioTV Live", LIVE_PLAYLIST_URL))
+            }
 
-            val m3uText = response.body?.string() ?: return@withContext false
-            val liveSources = parseM3uLiveSources(m3uText)
-            if (liveSources.isEmpty()) return@withContext false
+            val allLiveSources = mutableMapOf<String, com.nemotv.player.data.model.StreamSource>()
+
+            for (pl in playlistsToFetch) {
+                try {
+                    val req = Request.Builder()
+                        .url("${pl.url}${if (pl.url.contains("?")) "&" else "?"}t=${System.currentTimeMillis()}")
+                        .header("User-Agent", if (pl.url.contains("allinonereborn")) "@allinone_reborn" else "NemoTV/2.0 (Android)")
+                        .build()
+                    val resp = httpClient.newCall(req).execute()
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string()
+                        if (!body.isNullOrBlank() && (body.contains("#EXTM3U") || body.contains("#EXTINF"))) {
+                            val sources = parseM3uLiveSources(body, pl.name)
+                            allLiveSources.putAll(sources)
+                        }
+                    }
+                } catch (pe: Exception) {
+                    pe.printStackTrace()
+                }
+            }
+
+            if (allLiveSources.isEmpty()) return@withContext false
 
             val updated = allChannels.map { ch ->
                 val normName = ch.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-                val freshSource = liveSources[ch.tvgId] ?: liveSources[normName]
+                val freshSource = allLiveSources[ch.tvgId] ?: allLiveSources[normName]
+
+                // Filter out dead 404 endpoints (jtv.mpd, jtv1.mpd)
+                val cleanSources = ch.sources.filter { s ->
+                    !s.url.contains("jtv.mpd") && !s.url.contains("jtv1.mpd")
+                }
 
                 if (freshSource != null) {
-                    val remaining = ch.sources.filter { it.url != freshSource.url }
+                    val remaining = cleanSources.filter { it.url != freshSource.url }
                     ch.copy(sources = listOf(freshSource) + remaining)
                 } else {
-                    ch
+                    ch.copy(sources = cleanSources)
                 }
             }
 
@@ -119,7 +161,7 @@ class ChannelRepository(private val context: Context) {
         }
     }
 
-    private fun parseM3uLiveSources(content: String): Map<String, com.nemotv.player.data.model.StreamSource> {
+    private fun parseM3uLiveSources(content: String, playlistName: String = "Live Playlist"): Map<String, com.nemotv.player.data.model.StreamSource> {
         val map = mutableMapOf<String, com.nemotv.player.data.model.StreamSource>()
         val lines = content.split('\n')
 
@@ -127,7 +169,7 @@ class ChannelRepository(private val context: Context) {
         var curName: String? = null
         var curLicenseKey: String? = null
         var curCookie: String? = null
-        var curUa: String = "Premium Plugx"
+        var curUa: String = if (playlistName.contains("AllInOne")) "@allinone_reborn" else "Premium Plugx"
 
         val tvgIdRegex = Regex("""tvg-id="([^"]+)"""")
         val tvgNameRegex = Regex("""tvg-name="([^"]+)"""")
@@ -139,7 +181,7 @@ class ChannelRepository(private val context: Context) {
             if (line.startsWith("#EXTINF:")) {
                 curLicenseKey = null
                 curCookie = null
-                curUa = "Premium Plugx"
+                curUa = if (playlistName.contains("AllInOne")) "@allinone_reborn" else "Premium Plugx"
 
                 val idMatch = tvgIdRegex.find(line)
                 val nameMatch = tvgNameRegex.find(line)
@@ -159,6 +201,9 @@ class ChannelRepository(private val context: Context) {
                     curCookie = cookieMatch?.groupValues?.get(1)
                 } catch (_: Exception) {}
             } else if (!line.startsWith("#") && line.startsWith("http")) {
+                // Ignore dead endpoints
+                if (line.contains("jtv.mpd") || line.contains("jtv1.mpd")) continue
+
                 val headers = mutableMapOf("User-Agent" to curUa)
                 if (!curCookie.isNullOrBlank()) {
                     headers["Cookie"] = curCookie
@@ -175,7 +220,7 @@ class ChannelRepository(private val context: Context) {
                     manifestType = manifestType,
                     drm = drmConfig,
                     headers = headers,
-                    playlistName = "Live Terminal JioTV"
+                    playlistName = playlistName
                 )
 
                 if (!curTvgId.isNullOrBlank()) {

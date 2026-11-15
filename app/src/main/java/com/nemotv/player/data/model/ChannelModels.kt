@@ -40,3 +40,16 @@ data class EpgProgram(
     val progressPercent: Float = 0.45f,
     val nextTitle: String
 )
+
+@Serializable
+data class PlaylistEntry(
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true
+)
+
+@Serializable
+data class MasterConfig(
+    val version: Int = 2,
+    val playlists: List<PlaylistEntry> = emptyList()
+)
