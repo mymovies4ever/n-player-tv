@@ -55,8 +55,8 @@ class NemoExoPlayer(
     var onSourceSwitched: ((sourceIndex: Int, totalSources: Int) -> Unit)? = null
 
     private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
     private inner class ClearKeyDrmCallback(
@@ -98,6 +98,12 @@ class NemoExoPlayer(
         initPlayer()
     }
 
+    fun ensurePlayerInitialized() {
+        if (exoPlayer == null) {
+            initPlayer()
+        }
+    }
+
     private fun initPlayer() {
         val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(context).apply {
             setExtensionRendererMode(androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
@@ -108,8 +114,21 @@ class NemoExoPlayer(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        // Lean TV LoadControl: Capped at 8MB RAM and 8s buffer to prevent OS Low Memory Killer
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 2500,
+                /* maxBufferMs = */ 8000,
+                /* bufferForPlaybackMs = */ 1000,
+                /* bufferForPlaybackAfterRebufferMs = */ 1500
+            )
+            .setTargetBufferBytes(8 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
         exoPlayer = ExoPlayer.Builder(context, renderersFactory)
             .setAudioAttributes(audioAttributes, true)
+            .setLoadControl(loadControl)
             .build().apply {
             playWhenReady = true
             addListener(object : Player.Listener {
@@ -180,17 +199,11 @@ class NemoExoPlayer(
         if (expTime != null && expTime < nowSec && repository != null && !isRefreshingTokens && !hasRefreshedTokenForCurrentChannel) {
             hasRefreshedTokenForCurrentChannel = true
             isRefreshingTokens = true
-            onStateChanged?.invoke(false, true, "Updating Stream Security Token...")
+            // Refresh in background without stalling instant playback attempt
             playerScope.launch {
                 repository.refreshLiveTokens()
                 isRefreshingTokens = false
-                val updatedCh = repository.allChannels.firstOrNull { it.id == channel.id } ?: channel
-                currentChannel = updatedCh
-                val s = updatedCh.sources.getOrElse(sourceIdx) { updatedCh.sources.firstOrNull() ?: source }
-                playSource(s)
-                onSourceSwitched?.invoke(sourceIdx, updatedCh.sources.size)
             }
-            return
         }
 
         playSource(source)
@@ -235,8 +248,8 @@ class NemoExoPlayer(
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(defaultUserAgent)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(20000)
+            .setConnectTimeoutMs(6000)
+            .setReadTimeoutMs(8000)
 
         source.headers?.let { headers ->
             val custom = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
@@ -334,10 +347,22 @@ class NemoExoPlayer(
     fun stop() {
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
+        exoPlayer?.clearVideoSurface()
+    }
+
+    fun releaseForBackground() {
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        exoPlayer?.clearVideoSurface()
+        exoPlayer?.release()
+        exoPlayer = null
     }
 
     fun release() {
         playerScope.cancel()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        exoPlayer?.clearVideoSurface()
         exoPlayer?.release()
         exoPlayer = null
     }

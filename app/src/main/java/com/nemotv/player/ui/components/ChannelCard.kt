@@ -61,17 +61,34 @@ fun ChannelCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Fixed LCN badge
-                Box(
-                    modifier = Modifier
-                        .background(FocusCyan.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = "#${channel.channelNumber.toString().padStart(3, '0')}",
-                        color = FocusCyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .background(FocusCyan.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "#${channel.channelNumber.toString().padStart(3, '0')}",
+                            color = FocusCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (channel.isMovie && !channel.year.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0xFF8B5CF6).copy(alpha = 0.25f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = channel.year,
+                                color = Color(0xFFA78BFA),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
 
                 // Source indicator badge
@@ -102,8 +119,8 @@ fun ChannelCard(
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(channel.logo)
-                            .size(96, 96)
-                            .crossfade(true)
+                            .size(80, 80)
+                            .crossfade(false)
                             .build(),
                         contentDescription = channel.name,
                         contentScale = ContentScale.Fit,

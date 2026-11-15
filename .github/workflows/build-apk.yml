@@ -39,13 +39,19 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+      - name: Extract Version
+        run: |
+          VERSION=$(grep 'versionName = ' app/build.gradle.kts | head -n1 | cut -d '"' -f2)
+          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
+          echo "Detected version: $VERSION"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: v2.0.3
-          name: "N-Player TV v2.0.3 (Decoder & Background Memory Fix)"
-          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Fixes background hardware decoder locking and memory consumption."
+          tag_name: "v${{ env.APP_VERSION }}"
+          name: "N-Player TV v${{ env.APP_VERSION }} (Movie Separation, Scroll-to-Top & Ultra-Lean Memory)"
+          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Includes Movie Separation, Fast Scroll-To-Top, Page Up/Down navigation, and ultra-lean memory optimization preventing TV background apps from force closing."
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

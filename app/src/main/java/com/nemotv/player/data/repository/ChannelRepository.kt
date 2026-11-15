@@ -67,8 +67,9 @@ class ChannelRepository(private val context: Context) {
         // 2. Try loading cached channels if present
         val cached = loadFromDiskCache()
         if (cached != null && cached.isNotEmpty()) {
+            val sorted = sortChannels(cached)
             withContext(Dispatchers.Main) {
-                allChannels = cached
+                allChannels = sorted
                 extractFilters()
             }
         } else {
@@ -77,7 +78,8 @@ class ChannelRepository(private val context: Context) {
                 val assetStream = context.assets.open("channels.json")
                 val content = assetStream.bufferedReader().use { it.readText() }
                 val list = json.decodeFromString<List<Channel>>(content)
-                val numbered = list.mapIndexed { idx, ch ->
+                val sorted = sortChannels(list)
+                val numbered = sorted.mapIndexed { idx, ch ->
                     ch.copy(channelNumber = idx + 1)
                 }
                 withContext(Dispatchers.Main) {
@@ -201,7 +203,8 @@ class ChannelRepository(private val context: Context) {
                 }
             }
 
-            val numbered = merged.mapIndexed { idx, ch ->
+            val sorted = sortChannels(merged)
+            val numbered = sorted.mapIndexed { idx, ch ->
                 ch.copy(channelNumber = idx + 1)
             }
 
@@ -216,6 +219,71 @@ class ChannelRepository(private val context: Context) {
             e.printStackTrace()
             false
         }
+    }
+
+    data class MovieMeta(val name: String, val year: String?, val rating: String?)
+
+    fun cleanMovieMetadata(raw: String): MovieMeta {
+        if (raw.isBlank()) return MovieMeta("", null, null)
+        var clean = raw.trim()
+        // 1. Remove broken image prefix fragments e.g. "0,720,1080_.jpg"
+        clean = clean.replace(Regex("""^["\s\d,._]*\.jpe?g["\s,]*""", RegexOption.IGNORE_CASE), "")
+        // 2. Remove group prefix e.g. VT 🎬| or #
+        clean = clean.replace(Regex("""^(?:VT\s*🎬\s*\|?|#)\s*""", RegexOption.IGNORE_CASE), "")
+        // 3. Extract pure movie name before (IMDb ... Director ...) or (2024 ...)
+        val match = Regex("""^([^(|]+)""").find(clean)
+        var name = match?.groupValues?.get(1)?.trim() ?: clean
+        // Strip trailing resolution tags
+        name = name.replace(Regex("""\s*(?:True\s*HD|1080p|720p|Atmos|WEB-DL|HEVC|x264|x265|HQ|HD).*$""", RegexOption.IGNORE_CASE), "").trim()
+
+        val yearMatch = Regex("""\b(19\d{2}|20\d{2})\b""").find(clean)
+        val year = yearMatch?.groupValues?.get(1)
+
+        val ratingMatch = Regex("""(?:IMDb|𝗜𝗠𝗗𝗯)\s*([\d.]+)""", RegexOption.IGNORE_CASE).find(clean)
+        val rating = ratingMatch?.groupValues?.get(1)
+
+        return MovieMeta(if (name.isNotBlank()) name else raw, year, rating)
+    }
+
+    private val languagePriorityMap = mapOf(
+        "Malayalam" to 1,
+        "Tamil" to 2,
+        "Telugu" to 3,
+        "Kannada" to 4,
+        "Hindi" to 5,
+        "English" to 6,
+        "Bengali" to 7,
+        "Marathi" to 8,
+        "Punjabi" to 9,
+        "Gujarati" to 10,
+        "Odia" to 11,
+        "Assamese" to 12,
+        "Bhojpuri" to 13,
+        "Urdu" to 14,
+        "General" to 99
+    )
+
+    fun sortChannels(channels: List<Channel>): List<Channel> {
+        return channels.sortedWith(Comparator { a, b ->
+            // 1. LIVE TV CHANNELS ALWAYS COME FIRST BEFORE VOD MOVIES!
+            val movieA = if (a.isMovie) 1 else 0
+            val movieB = if (b.isMovie) 1 else 0
+            if (movieA != movieB) {
+                return@Comparator movieA.compareTo(movieB)
+            }
+
+            // 2. Language Priority
+            val langA = a.language ?: "General"
+            val langB = b.language ?: "General"
+            val pA = languagePriorityMap[langA] ?: 999
+            val pB = languagePriorityMap[langB] ?: 999
+            if (pA != pB) {
+                return@Comparator pA.compareTo(pB)
+            }
+
+            // 3. Alphabetical
+            a.name.compareTo(b.name, ignoreCase = true)
+        })
     }
 
     private fun parseM3u(content: String, playlistName: String = "Live Playlist"): ParsedM3u {
@@ -300,15 +368,40 @@ class ChannelRepository(private val context: Context) {
                 }
 
                 val chId = if (!curTvgId.isNullOrBlank()) "tvg_$curTvgId" else "ch_${curName?.replace(Regex("[^a-z0-9]"), "")}"
+
+                val gLower = (curGroup ?: "").lowercase(Locale.ROOT)
+                val tLower = curTitle.lowercase(Locale.ROOT)
+                val hasYear = Regex("""\((?:19|20)\d{2}\)""").containsMatchIn(tLower) || Regex("""\b(?:19|20)\d{2}\b""").containsMatchIn(tLower)
+                val isVodGroup = gLower.contains("vod") || gLower.contains("vt 🎬") ||
+                        gLower.contains("tamil movies") || gLower.contains("hindi movies") ||
+                        gLower.contains("telugu movies") || gLower.contains("malayalam movies")
+                val isMovie = isVodGroup || hasYear
+
+                var finalTitle = curTitle
+                var metaYear: String? = null
+                var metaRating: String? = null
+                if (isMovie) {
+                    val meta = cleanMovieMetadata(curTitle)
+                    finalTitle = meta.name
+                    metaYear = meta.year
+                    metaRating = meta.rating
+                }
+
+                val detectedCat = if (isMovie) "Movies" else detectCategory(curGroup, finalTitle)
+                val detectedLang = detectLanguage(curGroup, finalTitle)
+
                 val ch = Channel(
                     id = chId,
-                    name = curTitle,
-                    title = curTitle,
+                    name = finalTitle,
+                    title = finalTitle,
                     tvgId = curTvgId,
                     logo = curLogo,
                     group = curGroup,
-                    category = detectCategory(curGroup, curTitle),
-                    language = detectLanguage(curGroup, curTitle),
+                    category = detectedCat,
+                    language = detectedLang,
+                    isMovie = isMovie,
+                    year = metaYear,
+                    rating = metaRating,
                     sources = listOf(source)
                 )
                 channelsList.add(ch)
@@ -366,13 +459,13 @@ class ChannelRepository(private val context: Context) {
     }
 
     private fun extractFilters() {
-        val catSet = allChannels.mapNotNull { it.category }.filter { it.isNotBlank() && it != "Movies" }.toSet()
+        val catSet = allChannels.mapNotNull { it.category }.filter { it.isNotBlank() }.toSet()
         val priorityCategories = listOf(
-            "All Channels", "Bigg Boss 24/7", "Sports", "Web Series",
-            "Entertainment", "News", "Kids", "Infotainment", "Music", "Regional", "Devotional"
+            "All Channels", "Entertainment", "Movies", "Sports", "News", "Kids",
+            "Infotainment", "Music", "Regional", "Devotional"
         )
         categories.clear()
-        categories.addAll(priorityCategories.filter { it == "All Channels" || catSet.contains(it) })
+        categories.addAll(priorityCategories.filter { it == "All Channels" || catSet.contains(it) || it == "Movies" })
         catSet.filter { !priorityCategories.contains(it) }.sorted().forEach { categories.add(it) }
 
         val langSet = allChannels.mapNotNull { it.language }.filter { it.isNotBlank() }.toSet()
@@ -388,12 +481,13 @@ class ChannelRepository(private val context: Context) {
     fun getFilteredChannels(
         category: String = "All Channels",
         language: String = "All Languages",
-        query: String = "",
-        section: String = "live"
+        query: String = ""
     ): List<Channel> {
-        var list = allChannels.filter { if (section == "vod") it.isMovie else !it.isMovie }
+        var list = allChannels
 
-        if (category != "All Channels" && category != "All Movies") {
+        if (category.equals("Movies", ignoreCase = true)) {
+            list = list.filter { it.isMovie || it.category.equals("Movies", ignoreCase = true) }
+        } else if (category != "All Channels") {
             list = list.filter { it.category.equals(category, ignoreCase = true) }
         }
 

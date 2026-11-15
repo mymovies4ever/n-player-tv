@@ -11,17 +11,30 @@ class NemoTVApp : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    // Cap memory cache to 15% of available RAM to preserve TV memory
-                    .maxSizePercent(0.15)
+                    // Strict 8% RAM cap prevents Android Low Memory Killer from killing background apps
+                    .maxSizePercent(0.08)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(30L * 1024 * 1024) // 30 MB disk cache
+                    .maxSizeBytes(20L * 1024 * 1024)
                     .build()
             }
-            .crossfade(true)
+            .allowRgb565(true) // Halves bitmap memory (2 bytes per pixel instead of 4)
+            .crossfade(false)
             .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level >= TRIM_MEMORY_BACKGROUND) {
+            coil.Coil.imageLoader(this).memoryCache?.clear()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        coil.Coil.imageLoader(this).memoryCache?.clear()
     }
 }

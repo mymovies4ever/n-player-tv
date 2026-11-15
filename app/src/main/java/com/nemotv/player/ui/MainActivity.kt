@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
     private var matchedChannelName = mutableStateOf<String?>(null)
     private var numberCommitJob: Job? = null
 
+    private var onGuidePageJump: ((Int) -> Unit)? = null
+    private var onGuideScrollToTop: (() -> Unit)? = null
+
     private var lastBackPressTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,6 +73,24 @@ class MainActivity : ComponentActivity() {
                     isSplashActive = false
                 }
 
+                val guideGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+                val coroutineScope = rememberCoroutineScope()
+
+                LaunchedEffect(guideGridState) {
+                    onGuidePageJump = { delta ->
+                        coroutineScope.launch {
+                            val cur = guideGridState.firstVisibleItemIndex
+                            val target = if (delta < 0) maxOf(0, cur + delta) else cur + delta
+                            guideGridState.animateScrollToItem(target)
+                        }
+                    }
+                    onGuideScrollToTop = {
+                        coroutineScope.launch {
+                            guideGridState.animateScrollToItem(0)
+                        }
+                    }
+                }
+
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (isSplashActive) {
                         SplashView(statusText = splashText)
@@ -93,6 +114,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         TVGuideScreen(
                             repository = repository,
+                            gridState = guideGridState,
                             onChannelSelected = { ch ->
                                 activeChannelState.value = ch
                                 isPlayingVideo.value = true
@@ -185,12 +207,26 @@ class MainActivity : ComponentActivity() {
                 return true
             }
             KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
-                tuneAdjacentChannel(1)
+                if (isPlayingVideo.value) {
+                    tuneAdjacentChannel(1)
+                } else {
+                    onGuidePageJump?.invoke(-24)
+                }
                 return true
             }
             KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
-                tuneAdjacentChannel(-1)
+                if (isPlayingVideo.value) {
+                    tuneAdjacentChannel(-1)
+                } else {
+                    onGuidePageJump?.invoke(24)
+                }
                 return true
+            }
+            KeyEvent.KEYCODE_PROG_BLUE -> {
+                if (!isPlayingVideo.value) {
+                    onGuideScrollToTop?.invoke()
+                    return true
+                }
             }
             KeyEvent.KEYCODE_PROG_YELLOW -> {
                 nemoPlayer.switchNextSource("Manual switch")
@@ -221,7 +257,8 @@ class MainActivity : ComponentActivity() {
 
     private fun tuneAdjacentChannel(delta: Int) {
         val current = activeChannelState.value ?: return
-        val list = repository.allChannels
+        // Live TV Channel Surfing: Skip VOD Movies
+        val list = repository.allChannels.filter { !it.isMovie }
         if (list.isEmpty()) return
 
         val currentIdx = list.indexOfFirst { it.id == current.id }
@@ -254,18 +291,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Stop playback and release hardware decoders (MediaCodec) when in background
-        nemoPlayer.stop()
+        // Release hardware decoders immediately when in background so other apps don't crash or force-close
+        nemoPlayer.releaseForBackground()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onResume() {
         super.onResume()
         hideSystemUI()
+        nemoPlayer.ensurePlayerInitialized()
         // Resume playing if returning to active player screen
         if (isPlayingVideo.value && activeChannelState.value != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             nemoPlayer.playChannel(activeChannelState.value!!, nemoPlayer.currentSourceIndex)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND || level >= TRIM_MEMORY_RUNNING_LOW) {
+            coil.Coil.imageLoader(this).memoryCache?.clear()
         }
     }
 

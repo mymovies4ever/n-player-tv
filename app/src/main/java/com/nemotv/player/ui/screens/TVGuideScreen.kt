@@ -1,10 +1,17 @@
 package com.nemotv.player.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
@@ -12,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -22,16 +31,20 @@ import com.nemotv.player.ui.components.ChannelCard
 import com.nemotv.player.ui.components.FilterChipRow
 import com.nemotv.player.ui.theme.BgDark
 import com.nemotv.player.ui.theme.FocusCyan
+import com.nemotv.player.ui.theme.SurfaceDark
 import com.nemotv.player.ui.theme.TextPrimary
 import com.nemotv.player.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 
 @Composable
 fun TVGuideScreen(
     repository: ChannelRepository,
+    gridState: LazyGridState = rememberLazyGridState(),
     onChannelSelected: (Channel) -> Unit
 ) {
     var selectedCategory by remember { mutableStateOf("All Channels") }
     var selectedLanguage by remember { mutableStateOf("All Languages") }
+    val coroutineScope = rememberCoroutineScope()
 
     val displayedChannels = remember(selectedCategory, selectedLanguage, repository.allChannels) {
         repository.getFilteredChannels(
@@ -49,7 +62,7 @@ fun TVGuideScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+                .padding(horizontal = 24.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -76,18 +89,49 @@ fun TVGuideScreen(
                 }
             }
 
-            // Stats Pill
-            Box(
-                modifier = Modifier
-                    .background(Color.White.copy(alpha = 0.06f), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            // Right Actions: Quick Jump-To-Top Button & Stats Pill
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "${displayedChannels.size} Channels Active",
-                    color = FocusCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                var isTopFocused by remember { mutableStateOf(false) }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (isTopFocused) FocusCyan.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, if (isTopFocused) FocusCyan else Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
+                        .onFocusChanged { isTopFocused = it.isFocused }
+                        .focusable()
+                        .clickable {
+                            coroutineScope.launch {
+                                gridState.animateScrollToItem(0)
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "⬆️ Top",
+                        color = if (isTopFocused) Color.White else FocusCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                // Stats Pill
+                Box(
+                    modifier = Modifier
+                        .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "${displayedChannels.size} Channels Active",
+                        color = FocusCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -95,7 +139,10 @@ fun TVGuideScreen(
         FilterChipRow(
             items = repository.categories,
             selectedItem = selectedCategory,
-            onSelect = { selectedCategory = it }
+            onSelect = {
+                selectedCategory = it
+                coroutineScope.launch { gridState.scrollToItem(0) }
+            }
         )
 
         // Language Filter Row
@@ -103,7 +150,10 @@ fun TVGuideScreen(
             items = repository.languages,
             selectedItem = selectedLanguage,
             prefix = "🌐",
-            onSelect = { selectedLanguage = it }
+            onSelect = {
+                selectedLanguage = it
+                coroutineScope.launch { gridState.scrollToItem(0) }
+            }
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -111,10 +161,11 @@ fun TVGuideScreen(
         // 6-Column Channel Grid
         LazyVerticalGrid(
             columns = GridCells.Fixed(6),
+            state = gridState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 20.dp),
-            contentPadding = PaddingValues(bottom = 24.dp),
+            contentPadding = PaddingValues(bottom = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -124,6 +175,53 @@ fun TVGuideScreen(
                     modifier = Modifier.height(130.dp),
                     onSelect = onChannelSelected
                 )
+            }
+
+            // End of List Action Banner for easy return to top
+            if (displayedChannels.size > 12) {
+                item(span = { GridItemSpan(6) }) {
+                    var isBannerFocused by remember { mutableStateOf(false) }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "End of Channel Catalog (${displayedChannels.size} Channels)",
+                                color = TextSecondary,
+                                fontSize = 13.sp
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isBannerFocused) FocusCyan.copy(alpha = 0.35f) else SurfaceDark)
+                                    .border(if (isBannerFocused) 2.dp else 1.dp, FocusCyan, RoundedCornerShape(10.dp))
+                                    .onFocusChanged { isBannerFocused = it.isFocused }
+                                    .focusable()
+                                    .clickable {
+                                        coroutineScope.launch {
+                                            gridState.animateScrollToItem(0)
+                                        }
+                                    }
+                                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "⬆️ Back to Top & Filter Tabs",
+                                    color = FocusCyan,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
