@@ -14,11 +14,15 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
+import androidx.media3.exoplayer.drm.MediaDrmCallback
+import androidx.media3.exoplayer.drm.ExoMediaDrm
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.model.StreamSource
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.UUID
+import java.io.IOException
 
 import androidx.media3.datasource.HttpDataSource
 import com.nemotv.player.data.repository.ChannelRepository
@@ -26,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 @OptIn(UnstableApi::class)
 class NemoExoPlayer(
@@ -47,6 +53,46 @@ class NemoExoPlayer(
 
     var onStateChanged: ((isPlaying: Boolean, isBuffering: Boolean, errorMsg: String?) -> Unit)? = null
     var onSourceSwitched: ((sourceIndex: Int, totalSources: Int) -> Unit)? = null
+
+    private val okHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
+    private inner class ClearKeyDrmCallback(
+        private val keyOrUrl: String
+    ) : MediaDrmCallback {
+        override fun executeProvisionRequest(uuid: UUID, request: ExoMediaDrm.ProvisionRequest): ByteArray {
+            throw UnsupportedOperationException("ClearKey does not require provisioning")
+        }
+
+        override fun executeKeyRequest(uuid: UUID, request: ExoMediaDrm.KeyRequest): ByteArray {
+            if (keyOrUrl.startsWith("http")) {
+                try {
+                    val req = Request.Builder()
+                        .url(keyOrUrl)
+                        .header("User-Agent", "@allinone_reborn")
+                        .build()
+                    val resp = okHttpClient.newCall(req).execute()
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.bytes()
+                        if (body != null && body.isNotEmpty()) {
+                            return body
+                        }
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+                throw IOException("Failed to load ClearKey from $keyOrUrl")
+            } else {
+                val jsonBytes = buildClearKeyW3cJsonBytes(keyOrUrl)
+                if (jsonBytes != null) {
+                    return jsonBytes
+                }
+                throw IOException("Invalid ClearKey hex format: $keyOrUrl")
+            }
+        }
+    }
 
     init {
         initPlayer()
@@ -210,24 +256,21 @@ class NemoExoPlayer(
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
-        // Configure ClearKey DRM if present
+        // Configure ClearKey DRM if present (supports HTTP key server or hex pair)
         val drmKey = source.drm?.key
-        if (!drmKey.isNullOrBlank() && (source.drm?.type?.contains("clearkey", ignoreCase = true) == true || drmKey.contains(":"))) {
-            val jsonBytes = buildClearKeyW3cJsonBytes(drmKey)
-            if (jsonBytes != null) {
-                val callback = LocalMediaDrmCallback(jsonBytes)
-                val drmManager = DefaultDrmSessionManager.Builder()
-                    .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
-                    .setMultiSession(true)
-                    .setPlayClearSamplesWithoutKeys(true)
-                    .build(callback)
-                mediaSourceFactory.setDrmSessionManagerProvider { drmManager }
+        if (!drmKey.isNullOrBlank()) {
+            val callback = ClearKeyDrmCallback(drmKey)
+            val drmManager = DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setMultiSession(true)
+                .setPlayClearSamplesWithoutKeys(true)
+                .build(callback)
+            mediaSourceFactory.setDrmSessionManagerProvider { drmManager }
 
-                val drmConfig = MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
-                    .setMultiSession(true)
-                    .build()
-                mediaItemBuilder.setDrmConfiguration(drmConfig)
-            }
+            val drmConfig = MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
+                .setMultiSession(true)
+                .build()
+            mediaItemBuilder.setDrmConfiguration(drmConfig)
         }
 
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())

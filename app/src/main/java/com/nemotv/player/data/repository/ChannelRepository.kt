@@ -175,7 +175,11 @@ class ChannelRepository(private val context: Context) {
                 }
 
                 if (freshSource != null) {
-                    val remaining = cleanSources.filter { it.url != freshSource.url }
+                    val freshBase = freshSource.url.substringBefore('?')
+                    val remaining = cleanSources.filter { s ->
+                        s.url.substringBefore('?') != freshBase &&
+                        s.playlistName != freshSource.playlistName
+                    }
                     merged.add(ch.copy(sources = listOf(freshSource) + remaining))
                 } else {
                     merged.add(ch.copy(sources = cleanSources))
