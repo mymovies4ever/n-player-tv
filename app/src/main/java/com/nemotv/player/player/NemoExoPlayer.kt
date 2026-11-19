@@ -168,6 +168,19 @@ class NemoExoPlayer(
                         return
                     }
 
+                    // Check for permanent dead links (404, 410, 502..504, DNS failure, corrupt manifest)
+                    val isDeadLink = (cause is HttpDataSource.InvalidResponseCodeException &&
+                            (cause.responseCode == 404 || cause.responseCode == 410 || cause.responseCode in 502..504)) ||
+                            cause is java.net.UnknownHostException ||
+                            cause is androidx.media3.common.ParserException
+
+                    val curCh = currentChannel
+                    val curSrc = curCh?.sources?.getOrNull(currentSourceIndex)
+
+                    if (isDeadLink && curCh != null && curSrc != null && repository != null) {
+                        repository.reportBrokenSource(curCh.id, curSrc.url)
+                    }
+
                     onStateChanged?.invoke(false, false, error.message)
                     // Trigger bounded auto-failover (does not loop infinitely)
                     switchNextSource("Playback error: ${error.errorCodeName}", isAutoFailover = true)

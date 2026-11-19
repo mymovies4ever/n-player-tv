@@ -305,6 +305,9 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             nemoPlayer.playChannel(activeChannelState.value!!, nemoPlayer.currentSourceIndex)
         }
+        if (::repository.isInitialized) {
+            repository.refreshLiveTokensAsync()
+        }
     }
 
     override fun onTrimMemory(level: Int) {

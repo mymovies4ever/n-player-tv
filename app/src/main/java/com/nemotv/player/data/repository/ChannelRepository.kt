@@ -43,18 +43,95 @@ class ChannelRepository(private val context: Context) {
         const val MASTER_CONFIG_URL = "https://nemotv-config.mymovies4ever.workers.dev/"
         const val LIVE_PLAYLIST_URL = "https://m3u8playlistterminal-jiotv.lovable.app/api/playlist"
         private const val CACHE_FILE_NAME = "channels_cache_v6.json"
+
+        val DEAD_DOMAINS = listOf(
+            "bq32.short.gy",
+            "vodep",
+            "player.mrfooll.xyz",
+            "fast1.mrfooll.xyz",
+            "madflixmovies.online",
+            "premiumplug.fun",
+            "app.ashokadigital.net",
+            "play.applelive.in",
+            "live.skystream.in",
+            "streamflexsmm.in",
+            "example.com",
+            "lovable.app",
+            "m3u8playlistterminal",
+            "jtv.mpd",
+            "jtv1.mpd",
+            "jtv25.m3u8",
+            "localhost",
+            "127.0.0.1"
+        )
+    }
+
+    fun isDeadSource(url: String): Boolean {
+        if (url.isBlank() || !url.startsWith("http")) return true
+        val uLower = url.lowercase(Locale.ROOT)
+        return DEAD_DOMAINS.any { uLower.contains(it) }
+    }
+
+    fun reportBrokenSource(channelId: String, brokenUrl: String) {
+        val current = allChannels.toMutableList()
+        val index = current.indexOfFirst { it.id == channelId }
+        if (index == -1) return
+
+        val ch = current[index]
+        val cleanUrl = brokenUrl.substringBefore('?')
+        val remainingSources = ch.sources.filter { it.url.substringBefore('?') != cleanUrl }
+
+        if (remainingSources.isEmpty()) {
+            // All sources for this channel are dead: purge the channel completely from fleet
+            current.removeAt(index)
+            val numbered = current.mapIndexed { idx, item -> item.copy(channelNumber = idx + 1) }
+            allChannels = numbered
+            extractFilters()
+            onChannelsUpdated?.invoke()
+            saveToDiskCache(numbered)
+        } else {
+            // Remove the broken source from this channel
+            val updatedCh = ch.copy(sources = remainingSources)
+            current[index] = updatedCh
+            allChannels = current
+            onChannelsUpdated?.invoke()
+            saveToDiskCache(current)
+        }
+    }
+
+    fun normalizeCanonicalName(raw: String): String {
+        var s = raw.trim()
+        // 1. Remove bracketed tags like [1080p], [FHD], [HD], [4K], etc.
+        s = s.replace(Regex("""\[[^\]]*\]"""), "")
+        // 2. Remove parenthesized tags like (Backup), (FHD), (HEVC), (Tata), (Jio), (AirTel), (Live)
+        s = s.replace(Regex("""\((?:backup|fhd|hevc|1080p|720p|4k|tata|jio|airtel|live|eng|hin|tam|mal|tel)[^)]*\)""", RegexOption.IGNORE_CASE), "")
+        // 3. Remove trailing pipe tags e.g. " | 1080p | FHD"
+        s = s.replace(Regex("""\s*\|\s*(?:fhd|1080p|720p|hevc|4k|h265|x265).*$""", RegexOption.IGNORE_CASE), "")
+        // 4. Remove trailing dots, colons, dashes
+        s = s.replace(Regex("""[\s\-_.:|]+$"""), "")
+        // 5. Clean movie metadata if movie
+        val (cleanName, _, _) = cleanMovieMetadata(s)
+        // 6. Return pure alphanumeric normalized string
+        return cleanName.lowercase(Locale.ROOT).replace(Regex("""[^a-z0-9]"""), "")
     }
 
     var allChannels by mutableStateOf<List<Channel>>(emptyList())
+        private set
+
+    var isSyncing by mutableStateOf(false)
         private set
 
     val categories: MutableList<String> = mutableStateListOf("All Channels")
     val languages: MutableList<String> = mutableStateListOf("All Languages")
 
     var onChannelsUpdated: (() -> Unit)? = null
+    private var periodicSyncJob: kotlinx.coroutines.Job? = null
 
     suspend fun initialize(): List<Channel> = withContext(Dispatchers.IO) {
-        if (allChannels.isNotEmpty()) return@withContext allChannels
+        if (allChannels.isNotEmpty()) {
+            startPeriodicSync()
+            return@withContext allChannels
+        }
 
         // 1. Wipe legacy caches from older builds
         try {
@@ -103,7 +180,46 @@ class ChannelRepository(private val context: Context) {
             }
         }
 
+        startPeriodicSync()
         allChannels
+    }
+
+    fun startPeriodicSync() {
+        if (periodicSyncJob?.isActive == true) return
+        periodicSyncJob = CoroutineScope(Dispatchers.IO).launch {
+            while (true) {
+                kotlinx.coroutines.delay(15 * 60 * 1000L) // Automatically refresh every 15 minutes
+                try {
+                    refreshLiveTokens()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    suspend fun forceClearCacheAndSync(): Int = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.Main) {
+            isSyncing = true
+        }
+        try {
+            // 1. Wipe all disk caches
+            try {
+                File(context.filesDir, CACHE_FILE_NAME).delete()
+                for (v in 1..5) {
+                    File(context.filesDir, "channels_cache_v$v.json").delete()
+                }
+            } catch (_: Exception) {}
+
+            // 2. Refresh live tokens bypassing any HTTP caches
+            refreshLiveTokens()
+            allChannels.size
+        } catch (e: Exception) {
+            e.printStackTrace()
+            0
+        } finally {
+            withContext(Dispatchers.Main) {
+                isSyncing = false
+            }
+        }
     }
 
     fun refreshLiveTokensAsync() {
@@ -119,12 +235,14 @@ class ChannelRepository(private val context: Context) {
 
     suspend fun refreshLiveTokens(): Boolean = withContext(Dispatchers.IO) {
         try {
-            // 1. Fetch master config from Cloudflare Worker
+            // 1. Fetch master config from Cloudflare Worker (strictly bypassing any HTTP/CDN cache)
             val playlistsToFetch = mutableListOf<PlaylistEntry>()
             try {
                 val configReq = Request.Builder()
-                    .url("$MASTER_CONFIG_URL?t=${System.currentTimeMillis()}")
+                    .url("$MASTER_CONFIG_URL?t=${System.currentTimeMillis()}&nocache=${System.nanoTime()}")
                     .header("User-Agent", "NemoTV/2.0 (Android)")
+                    .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                    .header("Pragma", "no-cache")
                     .build()
                 val configResp = httpClient.newCall(configReq).execute()
                 if (configResp.isSuccessful) {
@@ -150,8 +268,10 @@ class ChannelRepository(private val context: Context) {
             for (pl in playlistsToFetch) {
                 try {
                     val req = Request.Builder()
-                        .url("${pl.url}${if (pl.url.contains("?")) "&" else "?"}t=${System.currentTimeMillis()}")
+                        .url("${pl.url}${if (pl.url.contains("?")) "&" else "?"}t=${System.currentTimeMillis()}&nocache=${System.nanoTime()}")
                         .header("User-Agent", if (pl.url.contains("allinonereborn")) "@allinone_reborn" else "NemoTV/2.0 (Android)")
+                        .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                        .header("Pragma", "no-cache")
                         .build()
                     val resp = httpClient.newCall(req).execute()
                     if (resp.isSuccessful) {
@@ -171,33 +291,41 @@ class ChannelRepository(private val context: Context) {
 
             // Deduplicate and aggregate channels solely from the active playlists
             val tvgMap = mutableMapOf<String, Channel>()
-            val nameMap = mutableMapOf<String, Channel>()
+            val canonicalMap = mutableMapOf<String, Channel>()
             val orderedList = mutableListOf<Channel>()
 
             for (ch in allParsedChannels) {
-                val normName = ch.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+                val validSources = ch.sources.filter { !isDeadSource(it.url) }
+                if (validSources.isEmpty()) continue
+
+                val canonical = normalizeCanonicalName(ch.name)
                 val tvg = ch.tvgId?.trim()
 
-                val existing = (if (!tvg.isNullOrBlank()) tvgMap[tvg] else null)
-                    ?: (if (normName.isNotBlank()) nameMap[normName] else null)
+                val existing = (if (!tvg.isNullOrBlank() && tvg != "0") tvgMap[tvg] else null)
+                    ?: (if (canonical.length >= 3) canonicalMap[canonical] else null)
 
                 if (existing != null) {
                     val existingUrls = existing.sources.map { it.url.substringBefore('?') }.toSet()
-                    val newSources = ch.sources.filter { it.url.substringBefore('?') !in existingUrls }
+                    val newSources = validSources.filter { it.url.substringBefore('?') !in existingUrls }
                     if (newSources.isNotEmpty()) {
-                        val updated = existing.copy(sources = existing.sources + newSources)
+                        val bestLogo = if (!existing.logo.isNullOrBlank()) existing.logo else ch.logo
+                        val updated = existing.copy(
+                            sources = existing.sources + newSources,
+                            logo = bestLogo
+                        )
                         val idx = orderedList.indexOf(existing)
                         if (idx != -1) {
                             orderedList[idx] = updated
                         }
                         if (!updated.tvgId.isNullOrBlank()) tvgMap[updated.tvgId] = updated
-                        val uName = updated.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-                        if (uName.isNotBlank()) nameMap[uName] = updated
+                        val uCanon = normalizeCanonicalName(updated.name)
+                        if (uCanon.isNotBlank()) canonicalMap[uCanon] = updated
                     }
                 } else {
-                    orderedList.add(ch)
-                    if (!tvg.isNullOrBlank()) tvgMap[tvg] = ch
-                    if (normName.isNotBlank()) nameMap[normName] = ch
+                    val cleanCh = ch.copy(sources = validSources)
+                    orderedList.add(cleanCh)
+                    if (!tvg.isNullOrBlank() && tvg != "0") tvgMap[tvg] = cleanCh
+                    if (canonical.length >= 3) canonicalMap[canonical] = cleanCh
                 }
             }
 
@@ -337,8 +465,8 @@ class ChannelRepository(private val context: Context) {
                     curCookie = cookieMatch?.groupValues?.get(1)
                 } catch (_: Exception) {}
             } else if (!line.startsWith("#") && line.startsWith("http")) {
-                // Ignore dead endpoints
-                if (line.contains("jtv.mpd") || line.contains("jtv1.mpd")) continue
+                // Ignore dead or placeholder endpoints
+                if (isDeadSource(line)) continue
 
                 val headers = mutableMapOf("User-Agent" to curUa)
                 if (!curCookie.isNullOrBlank()) {

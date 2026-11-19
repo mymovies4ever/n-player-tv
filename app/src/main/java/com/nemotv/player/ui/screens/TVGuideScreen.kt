@@ -89,13 +89,57 @@ fun TVGuideScreen(
                 }
             }
 
-            // Right Actions: Quick Jump-To-Top Button & Stats Pill
+            // Right Actions: Quick Jump-To-Top Button, Clear & Sync Button & Stats Pill
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 var isTopFocused by remember { mutableStateOf(false) }
+                var isSyncFocused by remember { mutableStateOf(false) }
+                val isSyncing = repository.isSyncing
+                val context = androidx.compose.ui.platform.LocalContext.current
 
+                // 1. One-click Live Sync & Cache Purge Button
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (isSyncFocused) FocusCyan.copy(alpha = 0.35f)
+                            else if (isSyncing) com.nemotv.player.ui.theme.AccentOrange.copy(alpha = 0.25f)
+                            else Color.White.copy(alpha = 0.08f)
+                        )
+                        .border(
+                            1.dp,
+                            if (isSyncFocused) FocusCyan
+                            else if (isSyncing) com.nemotv.player.ui.theme.AccentOrange
+                            else Color.White.copy(alpha = 0.15f),
+                            RoundedCornerShape(16.dp)
+                        )
+                        .onFocusChanged { isSyncFocused = it.isFocused }
+                        .focusable(!isSyncing)
+                        .clickable(enabled = !isSyncing) {
+                            coroutineScope.launch {
+                                android.widget.Toast.makeText(context, "Clearing cache & syncing latest playlist...", android.widget.Toast.LENGTH_SHORT).show()
+                                val count = repository.forceClearCacheAndSync()
+                                if (count > 0) {
+                                    android.widget.Toast.makeText(context, "✓ Playlist Updated: $count Channels Live", android.widget.Toast.LENGTH_LONG).show()
+                                } else {
+                                    android.widget.Toast.makeText(context, "✕ Sync failed. Check internet connection.", android.widget.Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isSyncing) "🔄 Syncing..." else "⚡ Sync Fleet",
+                        color = if (isSyncFocused) Color.White else if (isSyncing) com.nemotv.player.ui.theme.AccentOrange else FocusCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                // 2. Jump to Top Button
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(16.dp))
@@ -119,7 +163,7 @@ fun TVGuideScreen(
                     )
                 }
 
-                // Stats Pill
+                // 3. Stats Pill
                 Box(
                     modifier = Modifier
                         .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
