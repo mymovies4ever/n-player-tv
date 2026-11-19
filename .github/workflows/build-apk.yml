@@ -50,8 +50,8 @@ jobs:
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
           tag_name: "v${{ env.APP_VERSION }}"
-          name: "N-Player TV v${{ env.APP_VERSION }} (Live Playlist Sync, Broken Link Purge & Smart Deduplication)"
-          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Adds one-click instant cache clear & sync without app restart, auto periodic background sync, dead link detection & purging, and smart multi-source duplication consolidation."
+          name: "N-Player TV v${{ env.APP_VERSION }} (Instant HLS Tuning, Safe Demotion & Live Sync)"
+          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Drastically accelerates playback startup with chunkless HLS preparation and 250ms buffer tuning; prevents channels from being deleted during temporary network glitches by safely demoting failing streams."
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

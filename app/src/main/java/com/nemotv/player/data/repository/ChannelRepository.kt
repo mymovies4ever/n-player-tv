@@ -73,30 +73,25 @@ class ChannelRepository(private val context: Context) {
     }
 
     fun reportBrokenSource(channelId: String, brokenUrl: String) {
+        val cleanUrl = brokenUrl.substringBefore('?')
         val current = allChannels.toMutableList()
         val index = current.indexOfFirst { it.id == channelId }
         if (index == -1) return
 
         val ch = current[index]
-        val cleanUrl = brokenUrl.substringBefore('?')
-        val remainingSources = ch.sources.filter { it.url.substringBefore('?') != cleanUrl }
 
-        if (remainingSources.isEmpty()) {
-            // All sources for this channel are dead: purge the channel completely from fleet
-            current.removeAt(index)
-            val numbered = current.mapIndexed { idx, item -> item.copy(channelNumber = idx + 1) }
-            allChannels = numbered
-            extractFilters()
-            onChannelsUpdated?.invoke()
-            saveToDiskCache(numbered)
-        } else {
-            // Remove the broken source from this channel
-            val updatedCh = ch.copy(sources = remainingSources)
-            current[index] = updatedCh
-            allChannels = current
-            onChannelsUpdated?.invoke()
-            saveToDiskCache(current)
+        // If the channel has multiple stream sources, demote the failing source to the end so working backups are tried first
+        if (ch.sources.size > 1) {
+            val failingSource = ch.sources.firstOrNull { it.url.substringBefore('?') == cleanUrl }
+            if (failingSource != null) {
+                val reordered = ch.sources.filter { it.url.substringBefore('?') != cleanUrl } + failingSource
+                current[index] = ch.copy(sources = reordered)
+                allChannels = current
+                saveToDiskCache(current)
+            }
         }
+        // Note: We deliberately DO NOT delete channels on runtime playback errors!
+        // Temporary server downtime, buffering, or ISP glitches will never erase channels from your guide.
     }
 
     fun normalizeCanonicalName(raw: String): String {

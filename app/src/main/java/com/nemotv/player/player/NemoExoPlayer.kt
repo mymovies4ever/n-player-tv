@@ -114,16 +114,16 @@ class NemoExoPlayer(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        // Lean TV LoadControl: Capped at 8MB RAM and 8s buffer to prevent OS Low Memory Killer
+        // Ultra-Fast Live TV LoadControl: starts playback in 250ms instead of waiting for full chunks
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2500,
-                /* maxBufferMs = */ 8000,
-                /* bufferForPlaybackMs = */ 1000,
-                /* bufferForPlaybackAfterRebufferMs = */ 1500
+                /* minBufferMs = */ 1500,
+                /* maxBufferMs = */ 10000,
+                /* bufferForPlaybackMs = */ 250,
+                /* bufferForPlaybackAfterRebufferMs = */ 500
             )
-            .setTargetBufferBytes(8 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setTargetBufferBytes(12 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
         exoPlayer = ExoPlayer.Builder(context, renderersFactory)
@@ -271,14 +271,18 @@ class NemoExoPlayer(
             }
         }
 
+        val hlsMediaSourceFactory = androidx.media3.exoplayer.hls.HlsMediaSource.Factory(httpDataSourceFactory)
+            .setAllowChunklessPreparation(true)
+
         val mediaSourceFactory = DefaultMediaSourceFactory(context)
             .setDataSourceFactory(httpDataSourceFactory)
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(rawUrl))
 
+        val isHls = rawUrl.contains(".m3u8", ignoreCase = true) || source.manifestType == "hls" || !rawUrl.contains(".mpd", ignoreCase = true)
         if (rawUrl.contains(".mpd", ignoreCase = true) || source.manifestType == "mpd") {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-        } else if (rawUrl.contains(".m3u8", ignoreCase = true) || source.manifestType == "hls") {
+        } else if (isHls) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
@@ -292,6 +296,7 @@ class NemoExoPlayer(
                 .setPlayClearSamplesWithoutKeys(true)
                 .build(callback)
             mediaSourceFactory.setDrmSessionManagerProvider { drmManager }
+            hlsMediaSourceFactory.setDrmSessionManagerProvider { drmManager }
 
             val drmConfig = MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
                 .setMultiSession(true)
@@ -299,7 +304,12 @@ class NemoExoPlayer(
             mediaItemBuilder.setDrmConfiguration(drmConfig)
         }
 
-        val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
+        val mediaItem = mediaItemBuilder.build()
+        val mediaSource = if (isHls) {
+            hlsMediaSourceFactory.createMediaSource(mediaItem)
+        } else {
+            mediaSourceFactory.createMediaSource(mediaItem)
+        }
         player.setMediaSource(mediaSource)
         player.prepare()
         player.play()
