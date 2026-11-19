@@ -42,7 +42,7 @@ class ChannelRepository(private val context: Context) {
     companion object {
         const val MASTER_CONFIG_URL = "https://nemotv-config.mymovies4ever.workers.dev/"
         const val LIVE_PLAYLIST_URL = "https://m3u8playlistterminal-jiotv.lovable.app/api/playlist"
-        private const val CACHE_FILE_NAME = "channels_cache_v5.json"
+        private const val CACHE_FILE_NAME = "channels_cache_v6.json"
     }
 
     var allChannels by mutableStateOf<List<Channel>>(emptyList())
@@ -62,6 +62,7 @@ class ChannelRepository(private val context: Context) {
             File(context.filesDir, "channels_cache_v2.json").delete()
             File(context.filesDir, "channels_cache_v3.json").delete()
             File(context.filesDir, "channels_cache_v4.json").delete()
+            File(context.filesDir, "channels_cache_v5.json").delete()
         } catch (_: Exception) {}
 
         // 2. Try loading cached channels if present
@@ -72,27 +73,35 @@ class ChannelRepository(private val context: Context) {
                 allChannels = sorted
                 extractFilters()
             }
+            // Asynchronously check for live playlist updates
+            refreshLiveTokensAsync()
         } else {
-            // 3. Fall back to bundled assets
-            try {
-                val assetStream = context.assets.open("channels.json")
-                val content = assetStream.bufferedReader().use { it.readText() }
-                val list = json.decodeFromString<List<Channel>>(content)
-                val sorted = sortChannels(list)
-                val numbered = sorted.mapIndexed { idx, ch ->
-                    ch.copy(channelNumber = idx + 1)
+            // First run or cache wiped: attempt live refresh immediately
+            val refreshed = try {
+                refreshLiveTokens()
+            } catch (_: Exception) {
+                false
+            }
+
+            if (!refreshed || allChannels.isEmpty()) {
+                // 3. Fall back to bundled assets if offline / worker unreachable
+                try {
+                    val assetStream = context.assets.open("channels.json")
+                    val content = assetStream.bufferedReader().use { it.readText() }
+                    val list = json.decodeFromString<List<Channel>>(content)
+                    val sorted = sortChannels(list)
+                    val numbered = sorted.mapIndexed { idx, ch ->
+                        ch.copy(channelNumber = idx + 1)
+                    }
+                    withContext(Dispatchers.Main) {
+                        allChannels = numbered
+                        extractFilters()
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
                 }
-                withContext(Dispatchers.Main) {
-                    allChannels = numbered
-                    extractFilters()
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
             }
         }
-
-        // 4. Asynchronously trigger fresh live token & playlist fetch
-        refreshLiveTokensAsync()
 
         allChannels
     }
@@ -158,52 +167,43 @@ class ChannelRepository(private val context: Context) {
                 }
             }
 
-            if (allLiveSources.isEmpty() && allParsedChannels.isEmpty()) return@withContext false
+            if (allParsedChannels.isEmpty()) return@withContext false
 
-            val currentFleet = allChannels.toList()
-            val existingIds = currentFleet.map { it.id }.toMutableSet()
-            val existingTvgs = currentFleet.mapNotNull { it.tvgId }.filter { it.isNotBlank() }.toMutableSet()
-            val existingNames = currentFleet.map { it.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "") }.toMutableSet()
+            // Deduplicate and aggregate channels solely from the active playlists
+            val tvgMap = mutableMapOf<String, Channel>()
+            val nameMap = mutableMapOf<String, Channel>()
+            val orderedList = mutableListOf<Channel>()
 
-            val merged = mutableListOf<Channel>()
-
-            // 1. Update existing channels with fresh sources & purge dead endpoints
-            for (ch in currentFleet) {
+            for (ch in allParsedChannels) {
                 val normName = ch.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-                val freshSource = allLiveSources[ch.tvgId] ?: allLiveSources[normName]
+                val tvg = ch.tvgId?.trim()
 
-                val cleanSources = ch.sources.filter { s ->
-                    !s.url.contains("jtv.mpd") && !s.url.contains("jtv1.mpd")
-                }
+                val existing = (if (!tvg.isNullOrBlank()) tvgMap[tvg] else null)
+                    ?: (if (normName.isNotBlank()) nameMap[normName] else null)
 
-                if (freshSource != null) {
-                    val freshBase = freshSource.url.substringBefore('?')
-                    val remaining = cleanSources.filter { s ->
-                        s.url.substringBefore('?') != freshBase &&
-                        s.playlistName != freshSource.playlistName
+                if (existing != null) {
+                    val existingUrls = existing.sources.map { it.url.substringBefore('?') }.toSet()
+                    val newSources = ch.sources.filter { it.url.substringBefore('?') !in existingUrls }
+                    if (newSources.isNotEmpty()) {
+                        val updated = existing.copy(sources = existing.sources + newSources)
+                        val idx = orderedList.indexOf(existing)
+                        if (idx != -1) {
+                            orderedList[idx] = updated
+                        }
+                        if (!updated.tvgId.isNullOrBlank()) tvgMap[updated.tvgId] = updated
+                        val uName = updated.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+                        if (uName.isNotBlank()) nameMap[uName] = updated
                     }
-                    merged.add(ch.copy(sources = listOf(freshSource) + remaining))
                 } else {
-                    merged.add(ch.copy(sources = cleanSources))
+                    orderedList.add(ch)
+                    if (!tvg.isNullOrBlank()) tvgMap[tvg] = ch
+                    if (normName.isNotBlank()) nameMap[normName] = ch
                 }
             }
 
-            // 2. Add brand new channels from playlist that were not in bundled fleet
-            for (newCh in allParsedChannels) {
-                val norm = newCh.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-                val hasTvg = !newCh.tvgId.isNullOrBlank() && existingTvgs.contains(newCh.tvgId)
-                val hasName = norm.isNotBlank() && existingNames.contains(norm)
-                val hasId = existingIds.contains(newCh.id)
+            if (orderedList.isEmpty()) return@withContext false
 
-                if (!hasTvg && !hasName && !hasId) {
-                    merged.add(newCh)
-                    existingIds.add(newCh.id)
-                    if (!newCh.tvgId.isNullOrBlank()) existingTvgs.add(newCh.tvgId)
-                    if (norm.isNotBlank()) existingNames.add(norm)
-                }
-            }
-
-            val sorted = sortChannels(merged)
+            val sorted = sortChannels(orderedList)
             val numbered = sorted.mapIndexed { idx, ch ->
                 ch.copy(channelNumber = idx + 1)
             }

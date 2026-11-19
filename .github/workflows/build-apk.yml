@@ -50,8 +50,8 @@ jobs:
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
           tag_name: "v${{ env.APP_VERSION }}"
-          name: "N-Player TV v${{ env.APP_VERSION }} (Movie Separation, Scroll-to-Top & Ultra-Lean Memory)"
-          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Includes Movie Separation, Fast Scroll-To-Top, Page Up/Down navigation, and ultra-lean memory optimization preventing TV background apps from force closing."
+          name: "N-Player TV v${{ env.APP_VERSION }} (Dynamic Playlist Sync & Cache Purge Fix)"
+          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Fixes playlist sync to purge stale disk caches and remove obsolete playlist entries automatically."
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
