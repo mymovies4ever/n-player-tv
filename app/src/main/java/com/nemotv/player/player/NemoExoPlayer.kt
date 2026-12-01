@@ -256,7 +256,7 @@ class NemoExoPlayer(
         val rawUrl = source.url.trim()
 
         val defaultUserAgent = source.headers?.get("User-Agent")
-            ?: "Mozilla/5.0 (SmartTV; NemoTV/2.0) AppleWebKit/537.36 Chrome/120.0"
+            ?: "OTT Navigator/1.6.7.4 (Linux;Android 11) ExoPlayerLib/2.15.1"
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(defaultUserAgent)
