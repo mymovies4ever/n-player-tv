@@ -9,7 +9,6 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -465,13 +464,12 @@ class NemoExoPlayer(
 
     private inner class ClearKeyMpdDataSource(
         private val upstream: DataSource
-    ) : BaseDataSource(/* isNetwork = */ true) {
+    ) : DataSource {
         private var patchedBytes: ByteArray? = null
         private var readPos: Int = 0
         private var resolvedUri: Uri? = null
 
         override fun addTransferListener(transferListener: TransferListener) {
-            super.addTransferListener(transferListener)
             upstream.addTransferListener(transferListener)
         }
 
@@ -482,7 +480,6 @@ class NemoExoPlayer(
                 return upstream.open(dataSpec)
             }
 
-            transferInitializing(dataSpec)
             val xml = try {
                 upstream.open(dataSpec)
                 resolvedUri = upstream.uri ?: dataSpec.uri
@@ -502,7 +499,6 @@ class NemoExoPlayer(
             val bytes = patchedXml.toByteArray(StandardCharsets.UTF_8)
             patchedBytes = bytes
             readPos = 0
-            transferStarted(dataSpec)
             return bytes.size.toLong()
         }
 
@@ -514,7 +510,6 @@ class NemoExoPlayer(
             val toRead = minOf(length, remaining)
             System.arraycopy(bytes, readPos, buffer, offset, toRead)
             readPos += toRead
-            bytesTransferred(toRead)
             return toRead
         }
 
@@ -527,7 +522,6 @@ class NemoExoPlayer(
                 patchedBytes = null
                 readPos = 0
                 resolvedUri = null
-                transferEnded()
             } else {
                 upstream.close()
             }
