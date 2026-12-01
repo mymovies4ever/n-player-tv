@@ -50,13 +50,7 @@ class NemoExoPlayer(
     private val playerScope = CoroutineScope(Dispatchers.Main)
     private var isRefreshingTokens = false
     private var hasRefreshedTokenForCurrentChannel = false
-    private val fallbackUserAgents = listOf(
-        "OTT Navigator/1.6.7.4 (Linux;Android 11) ExoPlayerLib/2.15.1",
-        "Mozilla/5.0 (SmartTV; NemoTV/2.0) AppleWebKit/537.36 Chrome/120.0",
-        "Dalvik/2.1.0 (Linux; U; Android 11; Android TV Build/R)",
-        "VLC/3.0.18 LibVLC/3.0.18"
-    )
-    private var currentUserAgentIndex = 0
+    private val ottNavigatorUserAgent = ChannelRepository.OTT_NAVIGATOR_UA
 
     var onStateChanged: ((isPlaying: Boolean, isBuffering: Boolean, errorMsg: String?) -> Unit)? = null
     var onSourceSwitched: ((sourceIndex: Int, totalSources: Int) -> Unit)? = null
@@ -78,7 +72,7 @@ class NemoExoPlayer(
                 try {
                     val req = Request.Builder()
                         .url(keyOrUrl)
-                        .header("User-Agent", "@allinone_reborn")
+                        .header("User-Agent", ottNavigatorUserAgent)
                         .build()
                     val resp = okHttpClient.newCall(req).execute()
                     if (resp.isSuccessful) {
@@ -158,15 +152,6 @@ class NemoExoPlayer(
                     val curCh = currentChannel
                     val curSrc = curCh?.sources?.getOrNull(currentSourceIndex)
 
-                    if (isAuthFailure && curSrc != null &&
-                        curSrc.headers?.get("User-Agent") == null &&
-                        currentUserAgentIndex + 1 < fallbackUserAgents.size
-                    ) {
-                        currentUserAgentIndex++
-                        playSource(curSrc)
-                        return
-                    }
-
                     if (isAuthFailure && repository != null && !isRefreshingTokens && !hasRefreshedTokenForCurrentChannel) {
                         hasRefreshedTokenForCurrentChannel = true
                         isRefreshingTokens = true
@@ -211,7 +196,6 @@ class NemoExoPlayer(
         }
         currentChannel = channel
         currentSourceIndex = sourceIdx
-        currentUserAgentIndex = 0
         val sources = channel.sources
         if (sources.isEmpty()) {
             onStateChanged?.invoke(false, false, "No stream sources available")
@@ -272,8 +256,7 @@ class NemoExoPlayer(
         val player = exoPlayer ?: return
         val rawUrl = source.url.trim()
 
-        val defaultUserAgent = source.headers?.get("User-Agent")
-            ?: fallbackUserAgents.getOrElse(currentUserAgentIndex) { fallbackUserAgents[0] }
+        val defaultUserAgent = ottNavigatorUserAgent
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(defaultUserAgent)

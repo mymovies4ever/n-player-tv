@@ -41,7 +41,7 @@ class ChannelRepository(private val context: Context) {
 
     companion object {
         const val MASTER_CONFIG_URL = "https://nemotv-config.mymovies4ever.workers.dev/"
-        const val LIVE_PLAYLIST_URL = "https://m3u8playlistterminal-jiotv.lovable.app/api/playlist"
+        const val OTT_NAVIGATOR_UA = "OTT Navigator/1.6.7.4 (Linux;Android 11) ExoPlayerLib/2.15.1"
         private const val CACHE_FILE_NAME = "channels_cache_v6.json"
 
         val DEAD_DOMAINS = listOf(
@@ -169,17 +169,22 @@ class ChannelRepository(private val context: Context) {
             isSyncing = true
         }
         try {
-            // 1. Wipe all disk caches
+            // 1. Wipe all disk caches and old in-memory channels
             try {
                 File(context.filesDir, CACHE_FILE_NAME).delete()
-                for (v in 1..5) {
+                File(context.filesDir, "channels_cache.json").delete()
+                for (v in 2..5) {
                     File(context.filesDir, "channels_cache_v$v.json").delete()
                 }
             } catch (_: Exception) {}
 
+            withContext(Dispatchers.Main) {
+                allChannels = emptyList()
+            }
+
             // 2. Refresh live tokens bypassing any HTTP caches
-            refreshLiveTokens()
-            allChannels.size
+            val ok = refreshLiveTokens()
+            if (ok) allChannels.size else 0
         } catch (e: Exception) {
             e.printStackTrace()
             0
@@ -208,7 +213,7 @@ class ChannelRepository(private val context: Context) {
             try {
                 val configReq = Request.Builder()
                     .url("$MASTER_CONFIG_URL?t=${System.currentTimeMillis()}&nocache=${System.nanoTime()}")
-                    .header("User-Agent", "NemoTV/2.0 (Android)")
+                    .header("User-Agent", OTT_NAVIGATOR_UA)
                     .header("Cache-Control", "no-cache, no-store, must-revalidate")
                     .header("Pragma", "no-cache")
                     .build()
@@ -224,11 +229,7 @@ class ChannelRepository(private val context: Context) {
                 ce.printStackTrace()
             }
 
-            // Fallback defaults if worker unreachable
-            if (playlistsToFetch.isEmpty()) {
-                playlistsToFetch.add(PlaylistEntry("AllInOne Reborn Live", "https://allinonereborn2.online/jiotv-m3u/jtv39.m3u8"))
-                playlistsToFetch.add(PlaylistEntry("Terminal JioTV Live", LIVE_PLAYLIST_URL))
-            }
+            if (playlistsToFetch.isEmpty()) return@withContext false
 
             val allLiveSources = mutableMapOf<String, StreamSource>()
             val allParsedChannels = mutableListOf<Channel>()
@@ -237,7 +238,7 @@ class ChannelRepository(private val context: Context) {
                 try {
                     val req = Request.Builder()
                         .url("${pl.url}${if (pl.url.contains("?")) "&" else "?"}t=${System.currentTimeMillis()}&nocache=${System.nanoTime()}")
-                        .header("User-Agent", if (pl.url.contains("allinonereborn")) "@allinone_reborn" else "NemoTV/2.0 (Android)")
+                        .header("User-Agent", OTT_NAVIGATOR_UA)
                         .header("Cache-Control", "no-cache, no-store, must-revalidate")
                         .header("Pragma", "no-cache")
                         .build()
@@ -394,7 +395,7 @@ class ChannelRepository(private val context: Context) {
         var curGroup: String? = null
         var curLicenseKey: String? = null
         var curCookie: String? = null
-        var curUa: String = if (playlistName.contains("AllInOne")) "@allinone_reborn" else "Premium Plugx"
+        var curUa: String = OTT_NAVIGATOR_UA
 
         val tvgIdRegex = Regex("""tvg-id="([^"]+)"""")
         val tvgNameRegex = Regex("""tvg-name="([^"]+)"""")
@@ -408,7 +409,7 @@ class ChannelRepository(private val context: Context) {
             if (line.startsWith("#EXTINF:")) {
                 curLicenseKey = null
                 curCookie = null
-                curUa = if (playlistName.contains("AllInOne")) "@allinone_reborn" else "Premium Plugx"
+                curUa = OTT_NAVIGATOR_UA
 
                 val idMatch = tvgIdRegex.find(line)
                 val nameMatch = tvgNameRegex.find(line)
@@ -425,7 +426,7 @@ class ChannelRepository(private val context: Context) {
             } else if (line.startsWith("#KODIPROP:inputstream.adaptive.license_key=")) {
                 curLicenseKey = line.substringAfter('=').trim()
             } else if (line.startsWith("#EXTVLCOPT:http-user-agent=")) {
-                curUa = line.substringAfter('=').trim()
+                curUa = OTT_NAVIGATOR_UA
             } else if (line.startsWith("#EXTHTTP:")) {
                 try {
                     val jsonPart = line.substring(9).trim()
