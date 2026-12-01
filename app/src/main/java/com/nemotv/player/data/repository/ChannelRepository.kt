@@ -123,55 +123,28 @@ class ChannelRepository(private val context: Context) {
     private var periodicSyncJob: kotlinx.coroutines.Job? = null
 
     suspend fun initialize(): List<Channel> = withContext(Dispatchers.IO) {
-        if (allChannels.isNotEmpty()) {
-            startPeriodicSync()
-            return@withContext allChannels
-        }
-
-        // 1. Wipe legacy caches from older builds
+        // 1. Always wipe all disk caches on reload so stale playlists never appear
         try {
+            File(context.filesDir, CACHE_FILE_NAME).delete()
             File(context.filesDir, "channels_cache.json").delete()
-            File(context.filesDir, "channels_cache_v2.json").delete()
-            File(context.filesDir, "channels_cache_v3.json").delete()
-            File(context.filesDir, "channels_cache_v4.json").delete()
-            File(context.filesDir, "channels_cache_v5.json").delete()
+            for (v in 2..5) {
+                File(context.filesDir, "channels_cache_v$v.json").delete()
+            }
         } catch (_: Exception) {}
 
-        // 2. Try loading cached channels if present
-        val cached = loadFromDiskCache()
-        if (cached != null && cached.isNotEmpty()) {
-            val sorted = sortChannels(cached)
-            withContext(Dispatchers.Main) {
-                allChannels = sorted
-                extractFilters()
-            }
-            // Asynchronously check for live playlist updates
-            refreshLiveTokensAsync()
-        } else {
-            // First run or cache wiped: attempt live refresh immediately
-            val refreshed = try {
-                refreshLiveTokens()
-            } catch (_: Exception) {
-                false
-            }
+        withContext(Dispatchers.Main) {
+            allChannels = emptyList()
+            isSyncing = true
+        }
 
-            if (!refreshed || allChannels.isEmpty()) {
-                // 3. Fall back to bundled assets if offline / worker unreachable
-                try {
-                    val assetStream = context.assets.open("channels.json")
-                    val content = assetStream.bufferedReader().use { it.readText() }
-                    val list = json.decodeFromString<List<Channel>>(content)
-                    val sorted = sortChannels(list)
-                    val numbered = sorted.mapIndexed { idx, ch ->
-                        ch.copy(channelNumber = idx + 1)
-                    }
-                    withContext(Dispatchers.Main) {
-                        allChannels = numbered
-                        extractFilters()
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+        // 2. Fetch fresh channels directly from Cloudflare Worker config
+        try {
+            refreshLiveTokens()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            withContext(Dispatchers.Main) {
+                isSyncing = false
             }
         }
 
