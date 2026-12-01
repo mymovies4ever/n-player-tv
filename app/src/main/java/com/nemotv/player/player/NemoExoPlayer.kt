@@ -9,27 +9,32 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
-import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import androidx.media3.exoplayer.drm.MediaDrmCallback
 import androidx.media3.exoplayer.drm.ExoMediaDrm
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.model.StreamSource
+import com.nemotv.player.data.repository.ChannelRepository
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
-import java.io.IOException
-
-import androidx.media3.datasource.HttpDataSource
-import com.nemotv.player.data.repository.ChannelRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -48,6 +53,7 @@ class NemoExoPlayer(
         private set
 
     private val playerScope = CoroutineScope(Dispatchers.Main)
+    private var prepareJob: Job? = null
     private var isRefreshingTokens = false
     private var hasRefreshedTokenForCurrentChannel = false
     private val ottNavigatorUserAgent = ChannelRepository.OTT_NAVIGATOR_UA
@@ -182,9 +188,15 @@ class NemoExoPlayer(
                         repository.reportBrokenSource(curCh.id, curSrc.url)
                     }
 
-                    onStateChanged?.invoke(false, false, error.message)
+                    val detail = when (cause) {
+                        is HttpDataSource.InvalidResponseCodeException ->
+                            "HTTP ${cause.responseCode} (${error.errorCodeName})"
+                        else ->
+                            "${error.errorCodeName}: ${cause?.localizedMessage ?: error.localizedMessage ?: "Stream error"}"
+                    }
+                    onStateChanged?.invoke(false, false, detail)
                     // Trigger bounded auto-failover (does not loop infinitely)
-                    switchNextSource("Playback error: ${error.errorCodeName}", isAutoFailover = true)
+                    switchNextSource(detail, isAutoFailover = true)
                 }
             })
         }
@@ -252,67 +264,149 @@ class NemoExoPlayer(
         }
     }
 
+    private data class ResolvedStream(
+        val finalUrl: String,
+        val cookieHeader: String?
+    )
+
+    private fun resolveStreamRedirect(rawUrl: String, existingHeaders: Map<String, String>?): ResolvedStream {
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(rawUrl)
+                .header("User-Agent", ottNavigatorUserAgent)
+            existingHeaders?.forEach { (k, v) ->
+                if (!k.equals("User-Agent", ignoreCase = true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            val resp = okHttpClient.newCall(reqBuilder.build()).execute()
+            val finalUrl = resp.request.url.toString()
+            val setCookies = resp.headers("Set-Cookie")
+                .mapNotNull { it.substringBefore(';').trim().takeIf { c -> c.contains('=') } }
+            resp.close()
+
+            val hdneaMatch = Regex("""__hdnea__=[^&\s]+""").find(finalUrl)
+                ?: Regex("""__hdnea__=[^&\s]+""").find(rawUrl)
+
+            val cookieParts = mutableListOf<String>()
+            existingHeaders?.entries
+                ?.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+                ?.value
+                ?.takeIf { it.isNotBlank() }
+                ?.let { cookieParts.add(it) }
+            if (hdneaMatch != null && cookieParts.none { it.contains("__hdnea__=") }) {
+                cookieParts.add(hdneaMatch.value)
+            }
+            setCookies.forEach { sc ->
+                val name = sc.substringBefore('=')
+                if (cookieParts.none { it.contains("$name=") }) {
+                    cookieParts.add(sc)
+                }
+            }
+
+            ResolvedStream(
+                finalUrl = finalUrl,
+                cookieHeader = cookieParts.takeIf { it.isNotEmpty() }?.joinToString("; ")
+            )
+        } catch (_: Exception) {
+            val hdneaMatch = Regex("""__hdnea__=[^&\s]+""").find(rawUrl)
+            ResolvedStream(
+                finalUrl = rawUrl,
+                cookieHeader = existingHeaders?.entries
+                    ?.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+                    ?.value
+                    ?: hdneaMatch?.value
+            )
+        }
+    }
+
     private fun playSource(source: StreamSource) {
         val player = exoPlayer ?: return
         val rawUrl = source.url.trim()
+        prepareJob?.cancel()
+        onStateChanged?.invoke(false, true, "Connecting to Stream...")
 
-        val defaultUserAgent = ottNavigatorUserAgent
-
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(defaultUserAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(6000)
-            .setReadTimeoutMs(8000)
-
-        source.headers?.let { headers ->
-            val custom = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
-            if (custom.isNotEmpty()) {
-                httpDataSourceFactory.setDefaultRequestProperties(custom)
+        prepareJob = playerScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                resolveStreamRedirect(rawUrl, source.headers)
             }
+            if (exoPlayer == null) return@launch
+
+            val finalUrl = resolved.finalUrl
+            val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+                .setUserAgent(ottNavigatorUserAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(6000)
+                .setReadTimeoutMs(8000)
+
+            val customHeaders = mutableMapOf<String, String>()
+            source.headers?.forEach { (k, v) ->
+                if (!k.equals("User-Agent", ignoreCase = true)) {
+                    customHeaders[k] = v
+                }
+            }
+            if (!resolved.cookieHeader.isNullOrBlank()) {
+                customHeaders["Cookie"] = resolved.cookieHeader
+            }
+            if (customHeaders.isNotEmpty()) {
+                httpDataSourceFactory.setDefaultRequestProperties(customHeaders)
+            }
+
+            val drmKey = source.drm?.key
+            val activeDataSourceFactory: DataSource.Factory = if (!drmKey.isNullOrBlank()) {
+                ClearKeyMpdDataSourceFactory(httpDataSourceFactory)
+            } else {
+                httpDataSourceFactory
+            }
+
+            val hlsMediaSourceFactory = androidx.media3.exoplayer.hls.HlsMediaSource.Factory(activeDataSourceFactory)
+                .setAllowChunklessPreparation(true)
+
+            val mediaSourceFactory = DefaultMediaSourceFactory(context)
+                .setDataSourceFactory(activeDataSourceFactory)
+
+            val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(finalUrl))
+
+            val isMpd = finalUrl.contains(".mpd", ignoreCase = true) ||
+                rawUrl.contains(".mpd", ignoreCase = true) ||
+                source.manifestType == "mpd"
+            val isHls = !isMpd && (finalUrl.contains(".m3u8", ignoreCase = true) ||
+                rawUrl.contains(".m3u8", ignoreCase = true) ||
+                source.manifestType == "hls")
+
+            if (isMpd) {
+                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            } else if (isHls) {
+                mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
+
+            // Configure ClearKey DRM if present (supports HTTP key server or hex pair)
+            if (!drmKey.isNullOrBlank()) {
+                val callback = ClearKeyDrmCallback(drmKey)
+                val drmManager = DefaultDrmSessionManager.Builder()
+                    .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                    .setMultiSession(true)
+                    .setPlayClearSamplesWithoutKeys(true)
+                    .build(callback)
+                mediaSourceFactory.setDrmSessionManagerProvider { drmManager }
+                hlsMediaSourceFactory.setDrmSessionManagerProvider { drmManager }
+
+                val drmConfig = MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
+                    .setMultiSession(true)
+                    .build()
+                mediaItemBuilder.setDrmConfiguration(drmConfig)
+            }
+
+            val mediaItem = mediaItemBuilder.build()
+            val mediaSource = if (isHls) {
+                hlsMediaSourceFactory.createMediaSource(mediaItem)
+            } else {
+                mediaSourceFactory.createMediaSource(mediaItem)
+            }
+            player.setMediaSource(mediaSource)
+            player.prepare()
+            player.play()
         }
-
-        val hlsMediaSourceFactory = androidx.media3.exoplayer.hls.HlsMediaSource.Factory(httpDataSourceFactory)
-            .setAllowChunklessPreparation(true)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(context)
-            .setDataSourceFactory(httpDataSourceFactory)
-
-        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(rawUrl))
-
-        val isHls = rawUrl.contains(".m3u8", ignoreCase = true) || source.manifestType == "hls" || !rawUrl.contains(".mpd", ignoreCase = true)
-        if (rawUrl.contains(".mpd", ignoreCase = true) || source.manifestType == "mpd") {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-        } else if (isHls) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-
-        // Configure ClearKey DRM if present (supports HTTP key server or hex pair)
-        val drmKey = source.drm?.key
-        if (!drmKey.isNullOrBlank()) {
-            val callback = ClearKeyDrmCallback(drmKey)
-            val drmManager = DefaultDrmSessionManager.Builder()
-                .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
-                .setMultiSession(true)
-                .setPlayClearSamplesWithoutKeys(true)
-                .build(callback)
-            mediaSourceFactory.setDrmSessionManagerProvider { drmManager }
-            hlsMediaSourceFactory.setDrmSessionManagerProvider { drmManager }
-
-            val drmConfig = MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
-                .setMultiSession(true)
-                .build()
-            mediaItemBuilder.setDrmConfiguration(drmConfig)
-        }
-
-        val mediaItem = mediaItemBuilder.build()
-        val mediaSource = if (isHls) {
-            hlsMediaSourceFactory.createMediaSource(mediaItem)
-        } else {
-            mediaSourceFactory.createMediaSource(mediaItem)
-        }
-        player.setMediaSource(mediaSource)
-        player.prepare()
-        player.play()
     }
 
     private fun buildClearKeyW3cJsonBytes(rawKey: String): ByteArray? {
@@ -363,17 +457,145 @@ class NemoExoPlayer(
         return data
     }
 
+    private inner class ClearKeyMpdDataSourceFactory(
+        private val upstreamFactory: DataSource.Factory
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource = ClearKeyMpdDataSource(upstreamFactory.createDataSource())
+    }
+
+    private inner class ClearKeyMpdDataSource(
+        private val upstream: DataSource
+    ) : BaseDataSource(/* isNetwork = */ true) {
+        private var patchedBytes: ByteArray? = null
+        private var readPos: Int = 0
+        private var resolvedUri: Uri? = null
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            super.addTransferListener(transferListener)
+            upstream.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val uriStr = dataSpec.uri.toString()
+            if (!uriStr.contains(".mpd", ignoreCase = true)) {
+                patchedBytes = null
+                return upstream.open(dataSpec)
+            }
+
+            transferInitializing(dataSpec)
+            val xml = try {
+                upstream.open(dataSpec)
+                resolvedUri = upstream.uri ?: dataSpec.uri
+
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = upstream.read(buf, 0, buf.size)
+                    if (n == C.RESULT_END_OF_INPUT || n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toString(StandardCharsets.UTF_8.name())
+            } finally {
+                try { upstream.close() } catch (_: Exception) {}
+            }
+            val patchedXml = injectClearKeyContentProtection(xml)
+            val bytes = patchedXml.toByteArray(StandardCharsets.UTF_8)
+            patchedBytes = bytes
+            readPos = 0
+            transferStarted(dataSpec)
+            return bytes.size.toLong()
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val bytes = patchedBytes ?: return upstream.read(buffer, offset, length)
+            if (length == 0) return 0
+            val remaining = bytes.size - readPos
+            if (remaining <= 0) return C.RESULT_END_OF_INPUT
+            val toRead = minOf(length, remaining)
+            System.arraycopy(bytes, readPos, buffer, offset, toRead)
+            readPos += toRead
+            bytesTransferred(toRead)
+            return toRead
+        }
+
+        override fun getUri(): Uri? = if (patchedBytes != null) resolvedUri else upstream.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+        override fun close() {
+            if (patchedBytes != null) {
+                patchedBytes = null
+                readPos = 0
+                resolvedUri = null
+                transferEnded()
+            } else {
+                upstream.close()
+            }
+        }
+    }
+
+    private fun injectClearKeyContentProtection(mpdXml: String): String {
+        if (mpdXml.contains("e2719d58-a985-b3c9-781a-b030af78d30e", ignoreCase = true)) {
+            return mpdXml
+        }
+        val kidRegex = Regex(
+            """(<ContentProtection\b[^>]*cenc:default_KID="([0-9a-fA-F-]+)"[^>]*/>)"""
+        )
+        var patched = kidRegex.replace(mpdXml) { match ->
+            val tag = match.groupValues[1]
+            val kidHex = match.groupValues[2].replace("-", "")
+            if (kidHex.length != 32) return@replace tag
+            val psshB64 = buildClearKeyV1PsshBase64(kidHex)
+            "$tag\n      <ContentProtection schemeIdUri=\"urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e\"><cenc:pssh xmlns:cenc=\"urn:mpeg:cenc:2013\">$psshB64</cenc:pssh></ContentProtection>"
+        }
+        // Strip Widevine ContentProtection when ClearKey is explicitly injected so Media3 picks ClearKey cleanly
+        if (patched != mpdXml) {
+            patched = patched.replace(
+                Regex("""<ContentProtection\b[^>]*urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed[^>]*/>""", RegexOption.IGNORE_CASE),
+                ""
+            )
+        }
+        return patched
+    }
+
+    private fun buildClearKeyV1PsshBase64(kidHex: String): String {
+        val kidBytes = hexToBytes(kidHex)
+        val clearKeySystemId = byteArrayOf(
+            0xE2.toByte(), 0x71, 0x9D.toByte(), 0x58,
+            0xA9.toByte(), 0x85.toByte(), 0xB3.toByte(), 0xC9.toByte(),
+            0x78, 0x1A, 0xB0.toByte(), 0x30,
+            0xAF.toByte(), 0x78, 0xD3.toByte(), 0x0E
+        )
+        val pssh = ByteArray(52)
+        // Box size = 52
+        pssh[3] = 52
+        // "pssh"
+        pssh[4] = 'p'.code.toByte(); pssh[5] = 's'.code.toByte(); pssh[6] = 's'.code.toByte(); pssh[7] = 'h'.code.toByte()
+        // Version 1, flags 0
+        pssh[8] = 1
+        // SystemID (16 bytes at offset 12)
+        System.arraycopy(clearKeySystemId, 0, pssh, 12, 16)
+        // KID count = 1 (4 bytes at offset 28)
+        pssh[31] = 1
+        // KID (16 bytes at offset 32)
+        System.arraycopy(kidBytes, 0, pssh, 32, 16)
+        // Data size = 0 (4 bytes at offset 48..51)
+        return Base64.getEncoder().encodeToString(pssh)
+    }
+
     fun pause() {
         exoPlayer?.pause()
     }
 
     fun stop() {
+        prepareJob?.cancel()
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
         exoPlayer?.clearVideoSurface()
     }
 
     fun releaseForBackground() {
+        prepareJob?.cancel()
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
         exoPlayer?.clearVideoSurface()
