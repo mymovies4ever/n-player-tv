@@ -19,9 +19,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.util.UnstableApi
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.repository.ChannelRepository
+import com.nemotv.player.data.update.OtaUpdateManager
+import com.nemotv.player.data.update.ReleaseInfo
 import com.nemotv.player.player.NemoExoPlayer
 import com.nemotv.player.ui.components.ChannelNumberOSD
 import com.nemotv.player.ui.components.SplashView
+import com.nemotv.player.ui.components.UpdateDialog
 import com.nemotv.player.ui.screens.TVGuideScreen
 import com.nemotv.player.ui.screens.TVPlayerScreen
 import com.nemotv.player.ui.theme.NemoTVTheme
@@ -34,6 +37,10 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var repository: ChannelRepository
     private lateinit var nemoPlayer: NemoExoPlayer
+    private lateinit var otaManager: OtaUpdateManager
+
+    private var availableUpdateState = mutableStateOf<ReleaseInfo?>(null)
+    private var showUpdateDialogState = mutableStateOf(false)
 
     private var activeChannelState = mutableStateOf<Channel?>(null)
     private var isPlayingVideo = mutableStateOf(false)
@@ -54,23 +61,36 @@ class MainActivity : ComponentActivity() {
 
         repository = ChannelRepository(applicationContext)
         nemoPlayer = NemoExoPlayer(applicationContext, repository)
+        otaManager = OtaUpdateManager(applicationContext)
 
         setContent {
             NemoTVTheme {
                 var isSplashActive by remember { mutableStateOf(true) }
                 var splashText by remember { mutableStateOf("Initializing Master Fleet...") }
+                var isDownloadingUpdate by remember { mutableStateOf(false) }
+                var downloadPercent by remember { mutableStateOf(0) }
+                var downloadedLabel by remember { mutableStateOf("") }
+                var updateError by remember { mutableStateOf<String?>(null) }
 
                 val playingChannel = activeChannelState.value
                 val isPlaying = isPlayingVideo.value
                 val miniEpgOpen = isMiniEpgOpen.value
                 val currentNumber = numberInput.value
                 val currentMatch = matchedChannelName.value
+                val availableUpdate = availableUpdateState.value
+                val showUpdateDialog = showUpdateDialogState.value
 
                 LaunchedEffect(Unit) {
                     val channels = repository.initialize()
                     splashText = "Loaded ${channels.size} Channels • Fleet Ready"
                     delay(3000)
                     isSplashActive = false
+                    // Silent background OTA update check after entering guide
+                    val latest = otaManager.checkForUpdate()
+                    if (latest != null) {
+                        availableUpdateState.value = latest
+                        showUpdateDialogState.value = true
+                    }
                 }
 
                 val guideGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
@@ -115,11 +135,78 @@ class MainActivity : ComponentActivity() {
                         TVGuideScreen(
                             repository = repository,
                             gridState = guideGridState,
+                            availableUpdate = availableUpdate,
+                            currentVersion = otaManager.currentVersion,
+                            onCheckUpdateClick = {
+                                if (availableUpdate != null) {
+                                    updateError = null
+                                    showUpdateDialogState.value = true
+                                } else {
+                                    coroutineScope.launch {
+                                        Toast.makeText(this@MainActivity, "Checking for updates...", Toast.LENGTH_SHORT).show()
+                                        val latest = otaManager.checkForUpdate()
+                                        if (latest != null) {
+                                            availableUpdateState.value = latest
+                                            updateError = null
+                                            showUpdateDialogState.value = true
+                                        } else {
+                                            Toast.makeText(this@MainActivity, "✓ You are on the latest version (v${otaManager.currentVersion})", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            },
                             onChannelSelected = { ch ->
                                 activeChannelState.value = ch
                                 isPlayingVideo.value = true
                                 isMiniEpgOpen.value = false
                                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        )
+                    }
+
+                    // OTA Update Dialog
+                    if (showUpdateDialog && availableUpdate != null) {
+                        UpdateDialog(
+                            release = availableUpdate,
+                            currentVersion = otaManager.currentVersion,
+                            isDownloading = isDownloadingUpdate,
+                            downloadPercent = downloadPercent,
+                            downloadedLabel = downloadedLabel,
+                            errorMessage = updateError,
+                            onStartUpdate = {
+                                if (!otaManager.canInstallPackages()) {
+                                    updateError = "Please allow 'Install unknown apps' for NemoTV, then tap Update Now again."
+                                    otaManager.openInstallPermissionSettings()
+                                    return@UpdateDialog
+                                }
+                                isDownloadingUpdate = true
+                                downloadPercent = 0
+                                downloadedLabel = ""
+                                updateError = null
+                                coroutineScope.launch {
+                                    val apkFile = otaManager.downloadApk(availableUpdate) { pct, done, total ->
+                                        downloadPercent = pct
+                                        val doneMb = done / (1024f * 1024f)
+                                        val totalMb = total / (1024f * 1024f)
+                                        downloadedLabel = "(%.1f / %.1f MB)".format(doneMb, totalMb)
+                                    }
+                                    isDownloadingUpdate = false
+                                    if (apkFile != null) {
+                                        val launched = otaManager.installApk(apkFile)
+                                        if (launched) {
+                                            showUpdateDialogState.value = false
+                                        } else {
+                                            updateError = "Could not open installer. Please try again."
+                                        }
+                                    } else {
+                                        updateError = "Download failed. Check internet connection and retry."
+                                    }
+                                }
+                            },
+                            onDismiss = {
+                                if (!isDownloadingUpdate) {
+                                    showUpdateDialogState.value = false
+                                }
                             }
                         )
                     }

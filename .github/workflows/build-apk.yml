@@ -50,8 +50,8 @@ jobs:
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
           tag_name: "v${{ env.APP_VERSION }}"
-          name: "N-Player TV v${{ env.APP_VERSION }} (Instant HLS Tuning, Safe Demotion & Live Sync)"
-          body: "100% Pure Native Android TV application built with AndroidX Media3 (ExoPlayer), Jetpack Compose, Live Auto-Token Sync & Refresh, and native ClearKey DRM. Drastically accelerates playback startup with chunkless HLS preparation and 250ms buffer tuning; prevents channels from being deleted during temporary network glitches by safely demoting failing streams."
+          name: "N-Player TV v${{ env.APP_VERSION }} (Full M3U Listing Fix & In-App OTA Updates)"
+          body: "Restores all JioTV jtv1.mpd channels previously dropped by DEAD_DOMAINS filtering (1,546/1,549 active channels parsed from jtv3889.m3u8). Adds native in-app OTA auto-updates via GitHub Releases with D-pad progress dialog and FileProvider installation."
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

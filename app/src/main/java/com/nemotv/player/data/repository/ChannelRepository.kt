@@ -58,9 +58,6 @@ class ChannelRepository(private val context: Context) {
             "example.com",
             "lovable.app",
             "m3u8playlistterminal",
-            "jtv.mpd",
-            "jtv1.mpd",
-            "jtv25.m3u8",
             "localhost",
             "127.0.0.1"
         )

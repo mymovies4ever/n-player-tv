@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.repository.ChannelRepository
+import com.nemotv.player.data.update.ReleaseInfo
 import com.nemotv.player.ui.components.ChannelCard
 import com.nemotv.player.ui.components.FilterChipRow
 import com.nemotv.player.ui.theme.BgDark
@@ -40,6 +41,9 @@ import kotlinx.coroutines.launch
 fun TVGuideScreen(
     repository: ChannelRepository,
     gridState: LazyGridState = rememberLazyGridState(),
+    availableUpdate: ReleaseInfo? = null,
+    currentVersion: String = "2.2.0",
+    onCheckUpdateClick: () -> Unit = {},
     onChannelSelected: (Channel) -> Unit
 ) {
     var selectedCategory by remember { mutableStateOf("All Channels") }
@@ -89,15 +93,48 @@ fun TVGuideScreen(
                 }
             }
 
-            // Right Actions: Quick Jump-To-Top Button, Clear & Sync Button & Stats Pill
+            // Right Actions: Update Button, Quick Jump-To-Top Button, Clear & Sync Button & Stats Pill
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 var isTopFocused by remember { mutableStateOf(false) }
                 var isSyncFocused by remember { mutableStateOf(false) }
+                var isUpdateFocused by remember { mutableStateOf(false) }
                 val isSyncing = repository.isSyncing
                 val context = androidx.compose.ui.platform.LocalContext.current
+
+                // 0. OTA Update Button
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (isUpdateFocused) FocusCyan.copy(alpha = 0.35f)
+                            else if (availableUpdate != null) com.nemotv.player.ui.theme.AccentOrange.copy(alpha = 0.25f)
+                            else Color.White.copy(alpha = 0.08f)
+                        )
+                        .border(
+                            1.dp,
+                            if (isUpdateFocused) FocusCyan
+                            else if (availableUpdate != null) com.nemotv.player.ui.theme.AccentOrange
+                            else Color.White.copy(alpha = 0.15f),
+                            RoundedCornerShape(16.dp)
+                        )
+                        .onFocusChanged { isUpdateFocused = it.isFocused }
+                        .focusable()
+                        .clickable { onCheckUpdateClick() }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (availableUpdate != null) "⬆ v${availableUpdate.version}" else "⬆ v$currentVersion",
+                        color = if (isUpdateFocused) Color.White
+                        else if (availableUpdate != null) com.nemotv.player.ui.theme.AccentOrange
+                        else TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
 
                 // 1. One-click Live Sync & Cache Purge Button
                 Box(
