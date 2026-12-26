@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.nemotv.player.data.epg.EpgRepository
 import com.nemotv.player.data.model.Channel
 import com.nemotv.player.data.model.EpgProgram
 import com.nemotv.player.data.model.StreamSource
@@ -118,6 +119,8 @@ class ChannelRepository(private val context: Context) {
 
     var onChannelsUpdated: (() -> Unit)? = null
     private var periodicSyncJob: kotlinx.coroutines.Job? = null
+    private val epgRepository = EpgRepository()
+    private val discoveredEpgUrls = mutableSetOf<String>()
 
     suspend fun initialize(): List<Channel> = withContext(Dispatchers.IO) {
         // 1. Always wipe all disk caches on reload so stale playlists never appear
@@ -200,7 +203,8 @@ class ChannelRepository(private val context: Context) {
 
     data class ParsedM3u(
         val channels: List<Channel>,
-        val sources: Map<String, StreamSource>
+        val sources: Map<String, StreamSource>,
+        val epgUrls: List<String> = emptyList()
     )
 
     suspend fun refreshLiveTokens(): Boolean = withContext(Dispatchers.IO) {
@@ -230,6 +234,7 @@ class ChannelRepository(private val context: Context) {
 
             val allLiveSources = mutableMapOf<String, StreamSource>()
             val allParsedChannels = mutableListOf<Channel>()
+            val allEpgUrls = mutableSetOf<String>()
 
             for (pl in playlistsToFetch) {
                 try {
@@ -246,6 +251,7 @@ class ChannelRepository(private val context: Context) {
                             val parsed = parseM3u(body, pl.name)
                             allLiveSources.putAll(parsed.sources)
                             allParsedChannels.addAll(parsed.channels)
+                            allEpgUrls.addAll(parsed.epgUrls)
                         }
                     }
                 } catch (pe: Exception) {
@@ -308,6 +314,20 @@ class ChannelRepository(private val context: Context) {
                 onChannelsUpdated?.invoke()
             }
             saveToDiskCache(numbered)
+            // Load real XMLTV EPG feeds discovered in M3U headers asynchronously (never blocks channel loading/playback)
+            if (allEpgUrls.isNotEmpty()) {
+                discoveredEpgUrls.clear()
+                discoveredEpgUrls.addAll(allEpgUrls)
+            }
+            val feedsToLoad = discoveredEpgUrls.toList()
+            if (feedsToLoad.isNotEmpty()) {
+                val wantedIds = numbered.mapNotNull { it.tvgId?.trim() }.filter { it.isNotEmpty() && it != "0" }.toSet()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        epgRepository.loadEpgFeeds(feedsToLoad, wantedIds)
+                    } catch (_: Exception) {}
+                }
+            }
             true
         } catch (e: Exception) {
             e.printStackTrace()
@@ -383,6 +403,7 @@ class ChannelRepository(private val context: Context) {
     private fun parseM3u(content: String, playlistName: String = "Live Playlist"): ParsedM3u {
         val sourcesMap = mutableMapOf<String, StreamSource>()
         val channelsList = mutableListOf<Channel>()
+        val epgUrls = mutableListOf<String>()
         val lines = content.split('\n')
 
         var curTvgId: String? = null
@@ -390,6 +411,7 @@ class ChannelRepository(private val context: Context) {
         var curTitle: String = ""
         var curLogo: String? = null
         var curGroup: String? = null
+        var curLangAttr: String? = null
         var curLicenseKey: String? = null
         var curCookie: String? = null
         var curUa: String = OTT_NAVIGATOR_UA
@@ -397,13 +419,22 @@ class ChannelRepository(private val context: Context) {
         val tvgIdRegex = Regex("""tvg-id="([^"]+)"""")
         val tvgNameRegex = Regex("""tvg-name="([^"]+)"""")
         val tvgLogoRegex = Regex("""tvg-logo="([^"]+)"""")
+        val tvgLangRegex = Regex("""tvg-language="([^"]+)"""")
         val groupTitleRegex = Regex("""group-title="([^"]+)"""")
+        val xTvgUrlRegex = Regex("""x-tvg-url="([^"]+)"""")
 
         for (rawLine in lines) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
 
-            if (line.startsWith("#EXTINF:")) {
+            if (line.startsWith("#EXTM3U")) {
+                val epgMatch = xTvgUrlRegex.find(line)
+                epgMatch?.groupValues?.get(1)
+                    ?.split(",")
+                    ?.map { it.trim() }
+                    ?.filter { it.startsWith("http") }
+                    ?.forEach { epgUrls.add(it) }
+            } else if (line.startsWith("#EXTINF:")) {
                 curLicenseKey = null
                 curCookie = null
                 curUa = OTT_NAVIGATOR_UA
@@ -411,6 +442,7 @@ class ChannelRepository(private val context: Context) {
                 val idMatch = tvgIdRegex.find(line)
                 val nameMatch = tvgNameRegex.find(line)
                 val logoMatch = tvgLogoRegex.find(line)
+                val langMatch = tvgLangRegex.find(line)
                 val groupMatch = groupTitleRegex.find(line)
                 val commaIdx = line.lastIndexOf(',')
                 val title = if (commaIdx != -1) line.substring(commaIdx + 1).trim() else ""
@@ -420,10 +452,12 @@ class ChannelRepository(private val context: Context) {
                 curTitle = if (title.isNotBlank()) title else (nameMatch?.groupValues?.get(1)?.trim() ?: "Live Channel")
                 curLogo = logoMatch?.groupValues?.get(1)?.trim()
                 curGroup = groupMatch?.groupValues?.get(1)?.trim()
+                curLangAttr = langMatch?.groupValues?.get(1)?.trim()
             } else if (line.startsWith("#KODIPROP:inputstream.adaptive.license_key=")) {
                 curLicenseKey = line.substringAfter('=').trim()
             } else if (line.startsWith("#EXTVLCOPT:http-user-agent=")) {
-                curUa = OTT_NAVIGATOR_UA
+                val parsedUa = line.substringAfter('=').trim()
+                curUa = if (parsedUa.isNotBlank()) parsedUa else OTT_NAVIGATOR_UA
             } else if (line.startsWith("#EXTHTTP:")) {
                 try {
                     val jsonPart = line.substring(9).trim()
@@ -482,7 +516,11 @@ class ChannelRepository(private val context: Context) {
                 }
 
                 val detectedCat = if (isMovie) "Movies" else detectCategory(curGroup, finalTitle)
-                val detectedLang = detectLanguage(curGroup, finalTitle)
+                val detectedLang = if (!curLangAttr.isNullOrBlank()) {
+                    normalizeLanguage(curLangAttr!!)
+                } else {
+                    detectLanguage(curGroup, finalTitle)
+                }
 
                 val ch = Channel(
                     id = chId,
@@ -501,12 +539,43 @@ class ChannelRepository(private val context: Context) {
                 channelsList.add(ch)
             }
         }
-        return ParsedM3u(channelsList, sourcesMap)
+        return ParsedM3u(channelsList, sourcesMap, epgUrls.distinct())
+    }
+
+    private fun normalizeLanguage(raw: String): String {
+        val s = raw.trim().lowercase(Locale.ROOT)
+        return when {
+            s.contains("malayalam") || s.contains("malyalam") -> "Malayalam"
+            s.contains("tamil") -> "Tamil"
+            s.contains("telugu") -> "Telugu"
+            s.contains("kannada") -> "Kannada"
+            s.contains("hindi") -> "Hindi"
+            s.contains("english") -> "English"
+            s.contains("bengali") || s.contains("bangla") -> "Bengali"
+            s.contains("marathi") -> "Marathi"
+            s.contains("punjabi") -> "Punjabi"
+            s.contains("gujarati") -> "Gujarati"
+            s.contains("odia") || s.contains("oriya") -> "Odia"
+            s.contains("assamese") -> "Assamese"
+            s.contains("bhojpuri") -> "Bhojpuri"
+            s.contains("urdu") -> "Urdu"
+            s.contains("nepali") -> "Nepali"
+            s.contains("french") -> "French"
+            else -> raw.trim().replaceFirstChar { it.uppercaseChar() }.ifBlank { "General" }
+        }
     }
 
     private fun detectCategory(group: String?, name: String): String {
-        val s = "${group ?: ""} $name".lowercase(Locale.ROOT)
+        val g = (group ?: "").lowercase(Locale.ROOT)
+        val s = "$g $name".lowercase(Locale.ROOT)
         return when {
+            g.contains("zee5") -> "ZEE5"
+            g.contains("sunnxt") -> "SunNxt"
+            g.contains("sonyliv") || g.contains("sony liv") -> "SonyLIV"
+            g.contains("local channel") -> "Local"
+            g.contains("lifestyle") -> "Lifestyle"
+            g.contains("educational") -> "Educational"
+            g.contains("international") || g.contains("srilanka") || g.contains("pluto") || g.contains("rakuten") -> "International"
             s.contains("sport") || s.contains("cricket") || s.contains("football") -> "Sports"
             s.contains("news") || s.contains("samachar") -> "News"
             s.contains("kid") || s.contains("cartoon") || s.contains("pogo") || s.contains("nick") -> "Kids"
@@ -521,13 +590,20 @@ class ChannelRepository(private val context: Context) {
     private fun detectLanguage(group: String?, name: String): String {
         val s = "${group ?: ""} $name".lowercase(Locale.ROOT)
         return when {
-            s.contains("malayalam") || s.contains("asianet") || s.contains("surya") || s.contains("mazhavil") || s.contains("kairali") -> "Malayalam"
+            s.contains("malayalam") || s.contains("malyalam") || s.contains("asianet") || s.contains("surya") || s.contains("mazhavil") || s.contains("kairali") -> "Malayalam"
             s.contains("tamil") || s.contains("sun tv") || s.contains("vijay") || s.contains("kalaignar") -> "Tamil"
             s.contains("telugu") || s.contains("etv") || s.contains("gemini") || s.contains("maa tv") -> "Telugu"
             s.contains("kannada") || s.contains("udaya") -> "Kannada"
             s.contains("bengali") || s.contains("bangla") -> "Bengali"
             s.contains("marathi") -> "Marathi"
             s.contains("punjabi") -> "Punjabi"
+            s.contains("gujarati") -> "Gujarati"
+            s.contains("odia") || s.contains("oriya") -> "Odia"
+            s.contains("assamese") -> "Assamese"
+            s.contains("bhojpuri") -> "Bhojpuri"
+            s.contains("urdu") -> "Urdu"
+            s.contains("nepali") -> "Nepali"
+            s.contains("french") -> "French"
             s.contains("hindi") -> "Hindi"
             s.contains("english") -> "English"
             else -> "General"
@@ -556,7 +632,8 @@ class ChannelRepository(private val context: Context) {
         val catSet = allChannels.mapNotNull { it.category }.filter { it.isNotBlank() }.toSet()
         val priorityCategories = listOf(
             "All Channels", "Entertainment", "Movies", "Sports", "News", "Kids",
-            "Infotainment", "Music", "Regional", "Devotional"
+            "Infotainment", "Music", "ZEE5", "SunNxt", "SonyLIV", "Local",
+            "Lifestyle", "Educational", "International", "Devotional"
         )
         categories.clear()
         categories.addAll(priorityCategories.filter { it == "All Channels" || catSet.contains(it) || it == "Movies" })
@@ -565,7 +642,8 @@ class ChannelRepository(private val context: Context) {
         val langSet = allChannels.mapNotNull { it.language }.filter { it.isNotBlank() }.toSet()
         val priorityLanguages = listOf(
             "All Languages", "Malayalam", "Tamil", "Hindi", "Telugu",
-            "Kannada", "English", "Bengali", "Marathi", "Punjabi", "General"
+            "Kannada", "English", "Bengali", "Marathi", "Punjabi",
+            "Gujarati", "Odia", "Assamese", "Bhojpuri", "Urdu", "General"
         )
         languages.clear()
         languages.addAll(priorityLanguages.filter { it == "All Languages" || langSet.contains(it) })
@@ -602,6 +680,10 @@ class ChannelRepository(private val context: Context) {
     }
 
     fun getEpgProgram(channel: Channel): EpgProgram {
+        // 1. Prefer real XMLTV EPG schedule when available
+        epgRepository.getCurrentProgram(channel.tvgId)?.let { return it }
+
+        // 2. Graceful fallback to time-slot placeholder schedule
         val cal = Calendar.getInstance()
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         val minute = cal.get(Calendar.MINUTE)

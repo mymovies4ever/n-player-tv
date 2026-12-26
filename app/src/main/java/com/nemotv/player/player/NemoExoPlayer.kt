@@ -66,7 +66,8 @@ class NemoExoPlayer(
         .build()
 
     private inner class ClearKeyDrmCallback(
-        private val keyOrUrl: String
+        private val keyOrUrl: String,
+        private val userAgent: String = ottNavigatorUserAgent
     ) : MediaDrmCallback {
         override fun executeProvisionRequest(uuid: UUID, request: ExoMediaDrm.ProvisionRequest): ByteArray {
             throw UnsupportedOperationException("ClearKey does not require provisioning")
@@ -74,20 +75,24 @@ class NemoExoPlayer(
 
         override fun executeKeyRequest(uuid: UUID, request: ExoMediaDrm.KeyRequest): ByteArray {
             if (keyOrUrl.startsWith("http")) {
-                try {
-                    val req = Request.Builder()
-                        .url(keyOrUrl)
-                        .header("User-Agent", ottNavigatorUserAgent)
-                        .build()
-                    val resp = okHttpClient.newCall(req).execute()
-                    if (resp.isSuccessful) {
-                        val body = resp.body?.bytes()
-                        if (body != null && body.isNotEmpty()) {
-                            return body
+                val uasToTry = listOf(userAgent, ottNavigatorUserAgent).distinct()
+                for (ua in uasToTry) {
+                    try {
+                        val req = Request.Builder()
+                            .url(keyOrUrl)
+                            .header("User-Agent", ua)
+                            .build()
+                        okHttpClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val body = resp.body?.bytes()
+                                if (body != null && body.isNotEmpty()) {
+                                    return body
+                                }
+                            }
                         }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
                 }
                 throw IOException("Failed to load ClearKey from $keyOrUrl")
             } else {
@@ -268,11 +273,20 @@ class NemoExoPlayer(
         val cookieHeader: String?
     )
 
+    private fun resolveUserAgent(existingHeaders: Map<String, String>?): String {
+        val customUa = existingHeaders?.entries
+            ?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.trim()
+        return if (!customUa.isNullOrBlank()) customUa else ottNavigatorUserAgent
+    }
+
     private fun resolveStreamRedirect(rawUrl: String, existingHeaders: Map<String, String>?): ResolvedStream {
         return try {
+            val activeUa = resolveUserAgent(existingHeaders)
             val reqBuilder = Request.Builder()
                 .url(rawUrl)
-                .header("User-Agent", ottNavigatorUserAgent)
+                .header("User-Agent", activeUa)
             existingHeaders?.forEach { (k, v) ->
                 if (!k.equals("User-Agent", ignoreCase = true)) {
                     reqBuilder.header(k, v)
@@ -332,8 +346,9 @@ class NemoExoPlayer(
             if (exoPlayer == null) return@launch
 
             val finalUrl = resolved.finalUrl
+            val activeUa = resolveUserAgent(source.headers)
             val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent(ottNavigatorUserAgent)
+                .setUserAgent(activeUa)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(6000)
                 .setReadTimeoutMs(8000)
@@ -381,7 +396,7 @@ class NemoExoPlayer(
 
             // Configure ClearKey DRM if present (supports HTTP key server or hex pair)
             if (!drmKey.isNullOrBlank()) {
-                val callback = ClearKeyDrmCallback(drmKey)
+                val callback = ClearKeyDrmCallback(drmKey, activeUa)
                 val drmManager = DefaultDrmSessionManager.Builder()
                     .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
                     .setMultiSession(true)
