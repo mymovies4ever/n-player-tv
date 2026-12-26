@@ -29,8 +29,17 @@ jobs:
       - name: Grant Execute Permission to Gradlew
         run: chmod +x gradlew
 
+      - name: Restore Persistent Signing Keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/nemotv-release.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/nemotv-release.jks" >> "$GITHUB_ENV"
+
       - name: Build Android APK
         run: ./gradlew assembleDebug --no-daemon
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -50,8 +59,8 @@ jobs:
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
           tag_name: "v${{ env.APP_VERSION }}"
-          name: "N-Player TV v${{ env.APP_VERSION }} (Real XMLTV EPG, Provider Filters & Safe UA Handling)"
-          body: "Adds background XMLTV (.xml.gz) EPG parsing from M3U x-tvg-url headers for real Now/Next schedules. Respects per-stream #EXTVLCOPT:http-user-agent with safe OTT Navigator fallback (including ClearKey key requests). Adds ZEE5, SunNxt, SonyLIV, Local, Lifestyle, Educational & International categories plus tvg-language and Gujarati/Odia/Assamese/Bhojpuri/Urdu/Nepali/French support."
+          name: "N-Player TV v${{ env.APP_VERSION }} (Persistent Signing Key for Seamless OTA & Dirty Flash)"
+          body: "Signs every build with a permanent keystore stored in GitHub Actions Secrets so all future dirty flashes and in-app OTA updates install seamlessly without signature mismatch errors. (One-time uninstall required only when migrating from older randomly-signed debug builds.)"
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
